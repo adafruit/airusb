@@ -26,6 +26,10 @@
 #include "esp_netif.h"
 #include "esp_heap_caps.h"
 #include "driver/gpio.h"
+#include "soc/soc_caps.h"
+#if SOC_CACHE_INTERNAL_MEM_VIA_L1CACHE
+#include "esp_cache.h"
+#endif
 
 #include <lwip/sockets.h>
 
@@ -63,6 +67,38 @@ static bool network_is_up() {
 
 
 static const char *const TAG = "usbip";
+
+// ── IN buffer cache hygiene (ESP32-P4) ─────────────────────────────────────
+// On the P4, internal RAM is accessed through the L1 data cache. ESP-IDF 5.5's
+// hcd_dwc only msyncs an IN transfer's buffer when it completes (M2C
+// invalidate), never before it starts. If the CPU still holds a DIRTY line for
+// that memory (left by whatever used the heap block before this transfer was
+// allocated), the cache can write it back while/after the USB DMA fills the
+// buffer, replacing 64 bytes of device data with stale bytes. Seen as 64-byte
+// zero blocks in eSCL scan JPEGs from a Brother DCP-L2640DW on the HS port.
+// Fix: write back + invalidate the whole buffer before every IN
+// submit, so no dirty line exists during the DMA. No-op where internal memory
+// is not cached (ESP32-S2/S3).
+static inline esp_err_t usb_submit_(usb_transfer_t *t) {
+#if SOC_CACHE_INTERNAL_MEM_VIA_L1CACHE
+  if ((t->bEndpointAddress & 0x80) && t->data_buffer && t->data_buffer_size) {
+    esp_cache_msync(t->data_buffer, t->data_buffer_size,
+                    ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_INVALIDATE |
+                    ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+  }
+#endif
+  return usb_host_transfer_submit(t);
+}
+
+// GRXFSIZ (RX FIFO size, in 4-byte lines) of the USB OTG controller, for the
+// health log. Only the S3 address is known/verified; other targets report 0.
+static inline uint32_t usb_fifo_rx_lines() {
+#if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32S2
+  return REG_READ(0x60080024);
+#else
+  return 0;
+#endif
+}
 
 
 
@@ -153,13 +189,25 @@ static usb_transfer_t *pool_acquire(size_t needed_size, uint32_t timeout_ms = 10
   }
 
   usb_transfer_t *xfer = nullptr;
-  TickType_t ticks = pdMS_TO_TICKS(100);  // Short wait, then fallback
+  // Small requests (CDC/HID reads, which a CDC-ACM host keeps 16+ of pending
+  // at all times, so the pool runs dry by design) don't wait: waiting 100 ms in
+  // the TCP task for every one of them made a CircuitPython REPL crawl. Large
+  // ones still wait briefly for a pooled buffer to come back.
+  TickType_t ticks = needed_size <= 1024 ? 0 : pdMS_TO_TICKS(100);
   if (xQueueReceive(s_transfer_pool, &xfer, ticks) == pdTRUE) {
     return xfer;
   }
   // Pool exhausted: fall back to runtime alloc so we never hard-fail a URB.
   // This preserves pool benefits 99% of the time while surviving bursts.
-  ESP_LOGW("pool", "Pool exhausted (needed=%u) — falling back to alloc", (unsigned)needed_size);
+  // Rate-limited: it is routine with CDC devices.
+  static uint32_t s_pool_miss = 0, s_pool_miss_log_ms = 0;
+  s_pool_miss++;
+  uint32_t now_ms = millis();
+  if (s_pool_miss_log_ms == 0 || now_ms - s_pool_miss_log_ms > 10000) {
+    s_pool_miss_log_ms = now_ms ? now_ms : 1;
+    ESP_LOGW("pool", "Pool exhausted (needed=%u) — falling back to alloc (%lu times so far)",
+             (unsigned)needed_size, (unsigned long)s_pool_miss);
+  }
   esp_err_t err = usb_host_transfer_alloc(needed_size, 0, &xfer);
   return (err == ESP_OK) ? xfer : nullptr;
 }
@@ -209,6 +257,16 @@ static bool interface_selected = false;  // Track if SET_INTERFACE was sent
 // Both are 0 when no device is connected.
 static uint8_t g_device_bulk_out_ep = 0;
 static uint8_t g_device_bulk_in_ep  = 0;
+
+// wMaxPacketSize of each IN endpoint (index = endpoint number), filled during
+// enumeration. ESP-IDF rejects an IN transfer whose num_bytes is not a multiple
+// of the endpoint's MPS: 64 on a Full-Speed bulk endpoint, 512 on High-Speed
+// (P4 HS port). 0 = unknown, fall back to BULK_MPS.
+static uint16_t g_in_ep_mps[16] = {0};
+static inline uint32_t in_ep_mps(uint8_t ep_addr) {
+  uint16_t m = g_in_ep_mps[ep_addr & 0x0F];
+  return m ? m : BULK_MPS;
+}
 
 // USB Host daemon task handles
 static TaskHandle_t usb_daemon_task_hdl = nullptr;
@@ -265,13 +323,103 @@ static volatile uint32_t g_heartbeat_usb_bout     = 0;
 // FreeRTOS Pipeline: TCP receiver queues bulk OUT data; USB executor delivers
 // ============================================================================
 struct BulkOutItem {
-  uint8_t ep_addr;    // USB endpoint address
-  uint8_t dev_addr;   // USB device address
-  uint32_t length;    // payload length
-  uint8_t *data;      // buffer freed by usb_bulk_out_task
+  uint8_t ep_addr{0};    // USB endpoint address
+  uint8_t dev_addr{0};   // USB device address
+  uint32_t length{0};    // payload length
+  uint8_t *data{nullptr};  // buffer freed by usb_bulk_out_task
+  // Completion-acknowledged URBs (see BulkOutAck below): the bulk OUT task sends
+  // the RET_SUBMIT itself, with the real status, once the URB's last chunk is done.
+  uint32_t seqnum{0};    // URB this chunk belongs to
+  bool report{false};    // true = bulk OUT task answers the URB (completion mode)
+  bool last{false};      // last chunk of the URB
 };
 
 static QueueHandle_t  s_bulk_out_queue   = nullptr;  // TCP → USB pipeline
+
+// ── Bulk OUT acknowledgement policy (YAML `bulk_out_ack`) ──────────────────
+// EARLY ("fake-ACK"): the URB is answered as soon as its data is read from TCP
+//   and queued. Hides Wi-Fi latency (up to 24 x 8 KB in flight) — what printing
+//   and the Epson scanner workarounds were built and tuned on — but the client
+//   never learns about a STALL, timeout or bus error on that data.
+// COMPLETION: the URB is answered when the device has accepted (or refused) all
+//   of it, with the real status and byte count, like a local host controller.
+//   Needed for USB mass storage (a STALL in the data stage must reach the host,
+//   or the kernel's error handling cannot work) and correct for most classes.
+// AUTO (default): EARLY for OUT endpoints of printer (07) or vendor-specific (ff)
+//   interfaces, COMPLETION for everything else.
+enum BulkOutAck : uint8_t { BULK_OUT_ACK_AUTO = 0, BULK_OUT_ACK_EARLY = 1, BULK_OUT_ACK_COMPLETION = 2 };
+static uint8_t g_bulk_out_ack = BULK_OUT_ACK_AUTO;
+static bool g_out_ep_early_class[16] = {};  // OUT ep number is on a printer/vendor interface (any alt)
+static inline bool out_ep_completion(uint8_t ep_addr) {
+  if (g_bulk_out_ack == BULK_OUT_ACK_EARLY) return false;
+  if (g_bulk_out_ack == BULK_OUT_ACK_COMPLETION) return true;
+  return !g_out_ep_early_class[ep_addr & 0x0F];
+}
+// Device-side halt seen on an OUT endpoint in completion mode: further URBs to
+// it fail with -EPIPE (as a host controller does) until the client sends
+// CLEAR_FEATURE(ENDPOINT_HALT).
+static volatile bool g_out_ep_halted[16] = {};
+
+// Completion-mode URBs not answered yet, so UNLINK can cancel them.
+struct OutUrbTrack { uint32_t seqnum; bool used; bool cancelled; };
+static constexpr int kOutTrackSize = 32;
+static OutUrbTrack s_out_track[kOutTrackSize] = {};
+static portMUX_TYPE s_out_track_mux = portMUX_INITIALIZER_UNLOCKED;
+static volatile uint32_t s_out_cur_seq = 0;   // completion URB whose chunk is on the bus now (0 = none)
+static volatile uint8_t  s_out_cur_ep  = 0;
+// UNLINK of the URB on the bus: 0 = none, 1 = halt+flush in progress, 2 = done.
+// The bulk OUT task waits for 2 and then re-activates the pipe.
+static volatile uint8_t  s_out_unlink_state = 0;
+
+static bool out_track_add(uint32_t seq) {
+  bool ok = false;
+  portENTER_CRITICAL(&s_out_track_mux);
+  for (int i = 0; i < kOutTrackSize; i++) {
+    if (!s_out_track[i].used) { s_out_track[i] = {seq, true, false}; ok = true; break; }
+  }
+  portEXIT_CRITICAL(&s_out_track_mux);
+  return ok;
+}
+// True if the URB was cancelled by UNLINK or is no longer tracked (dead session).
+static bool out_track_cancelled(uint32_t seq) {
+  bool c = true;
+  portENTER_CRITICAL(&s_out_track_mux);
+  for (int i = 0; i < kOutTrackSize; i++) {
+    if (s_out_track[i].used && s_out_track[i].seqnum == seq) { c = s_out_track[i].cancelled; break; }
+  }
+  portEXIT_CRITICAL(&s_out_track_mux);
+  return c;
+}
+// Mark cancelled. Returns false if the URB is not tracked (never was, or already answered).
+static bool out_track_cancel(uint32_t seq) {
+  bool found = false;
+  portENTER_CRITICAL(&s_out_track_mux);
+  for (int i = 0; i < kOutTrackSize; i++) {
+    if (s_out_track[i].used && s_out_track[i].seqnum == seq) { s_out_track[i].cancelled = true; found = true; break; }
+  }
+  portEXIT_CRITICAL(&s_out_track_mux);
+  return found;
+}
+// Remove; returns true if the URB must still be answered (tracked and not cancelled).
+static bool out_track_finish(uint32_t seq) {
+  bool answer = false;
+  portENTER_CRITICAL(&s_out_track_mux);
+  for (int i = 0; i < kOutTrackSize; i++) {
+    if (s_out_track[i].used && s_out_track[i].seqnum == seq) {
+      answer = !s_out_track[i].cancelled;
+      s_out_track[i].used = false;
+      break;
+    }
+  }
+  portEXIT_CRITICAL(&s_out_track_mux);
+  return answer;
+}
+static void out_track_clear_all() {
+  portENTER_CRITICAL(&s_out_track_mux);
+  for (int i = 0; i < kOutTrackSize; i++) s_out_track[i].used = false;
+  portEXIT_CRITICAL(&s_out_track_mux);
+  for (int i = 0; i < 16; i++) g_out_ep_halted[i] = false;
+}
 
 // ── ESP-IDF Bulk OUT helper ──
 // Uses a pre-allocated static transfer. NEVER calls endpoint_halt/flush/clear
@@ -329,7 +477,7 @@ static int espapi_bulk_out(uint8_t dev_addr, uint8_t ep_addr, const uint8_t *dat
   xSemaphoreTake(s_espapi_out_sem, 0);  // Clear stale
   s_espapi_out_inflight = true;
 
-  esp_err_t err = usb_host_transfer_submit(s_espapi_out_xfer);
+  esp_err_t err = usb_submit_(s_espapi_out_xfer);
   if (err != ESP_OK) {
     s_espapi_out_inflight = false;
     ESP_LOGW("espapi", "Bulk OUT submit failed: %s", esp_err_to_name(err));
@@ -396,8 +544,9 @@ static int espapi_bulk_in(uint8_t dev_addr, uint8_t ep_addr, uint8_t *data_out, 
     }
   }
 
-  uint32_t alloc_len = max_len;
-  if (alloc_len < BULK_MPS) alloc_len = BULK_MPS;
+  // Round up to a whole number of max-size packets (IDF requirement for IN).
+  const uint32_t mps = in_ep_mps(ep_addr);
+  uint32_t alloc_len = max_len ? ((max_len + mps - 1) / mps) * mps : mps;
 
   // Ensure transfer object exists and is big enough  
   if (s_espapi_in_xfer && s_espapi_in_xfer->data_buffer_size < alloc_len) {
@@ -419,7 +568,7 @@ static int espapi_bulk_in(uint8_t dev_addr, uint8_t ep_addr, uint8_t *data_out, 
   xSemaphoreTake(s_espapi_in_sem, 0);  // Clear stale
   s_espapi_in_inflight = true;
 
-  esp_err_t err = usb_host_transfer_submit(s_espapi_in_xfer);
+  esp_err_t err = usb_submit_(s_espapi_in_xfer);
   if (err != ESP_OK) {
     s_espapi_in_inflight = false;
     ESP_LOGD("espapi", "Bulk IN submit failed: %s", esp_err_to_name(err));
@@ -529,9 +678,92 @@ static inline void safe_ep_flush(usb_device_handle_t h, uint8_t ep) {
   if (!h || !g_usb_pipes_active) return;
   usb_host_endpoint_flush(h, ep);
 }
+// NOTE: usb_host_endpoint_clear() only moves a HALTED pipe back to ACTIVE. It
+// does NOT send CLEAR_FEATURE(ENDPOINT_HALT) to the device and does NOT reset
+// the host DATA toggle. For a real halt clear see clear_halt_on_device(), or
+// the forwarded client CLEAR_FEATURE in handle_control_transfer_().
 static inline void safe_ep_clear(usb_device_handle_t h, uint8_t ep) {
   if (!h || !g_usb_pipes_active) return;
   usb_host_endpoint_clear(h, ep);
+}
+
+// ── Host-side DATA toggle reset ────────────────────────────────────────────
+// ESP-IDF's DWC HCD keeps a bulk/interrupt pipe's next DATA PID only in its
+// channel's HCTSIZ.PID, and usb_host_endpoint_clear() (HCD_PIPE_CMD_CLEAR) does
+// NOT reset it, nor does it send CLEAR_FEATURE to the device. After a real
+// CLEAR_FEATURE(ENDPOINT_HALT) the device restarts that endpoint at DATA0
+// (USB 2.0 9.4.5), so the host channel must as well, or the next packet is
+// dropped as a "duplicate" (IN) or silently ignored by the device (OUT).
+// Each IDF pipe owns one channel for its whole life and HCCHAR holds its
+// device address / endpoint / direction, so find it and set PID = DATA0 while
+// the channel is idle (call after halt + flush). Returns the number of channels
+// reset, -1 if unsupported, -2 if the channel was still enabled.
+#if CONFIG_IDF_TARGET_ESP32P4
+#include "hal/usb_dwc_ll.h"
+#define AIRUSB_DWC_DEV USB_DWC_HS   // usb_host_config_t.peripheral_map = 0 → HS controller
+#elif CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32S2
+#include "hal/usb_dwc_ll.h"
+#define AIRUSB_DWC_DEV USB_DWC
+#endif
+static int reset_host_toggle(usb_device_handle_t h, uint8_t ep_addr) {
+#ifdef AIRUSB_DWC_DEV
+  if (!h || !g_usb_pipes_active || (ep_addr & 0x0F) == 0) return -1;
+  usb_device_info_t info;
+  if (usb_host_device_info(h, &info) != ESP_OK) return -1;
+  usb_dwc_dev_t *dev = &AIRUSB_DWC_DEV;
+  int nch = dev->ghwcfg2_reg.numhstchnl + 1;
+  const int max_ch = sizeof(dev->host_chans) / sizeof(dev->host_chans[0]);
+  if (nch > max_ch) nch = max_ch;
+  int n = 0;
+  for (int i = 0; i < nch; i++) {
+    volatile usb_dwc_host_chan_regs_t *ch = usb_dwc_ll_chan_get_regs(dev, i);
+    usb_dwc_hcchar_reg_t hcchar;
+    hcchar.val = ch->hcchar_reg.val;
+    if (hcchar.devaddr != info.dev_addr || hcchar.epnum != (ep_addr & 0x0Fu) ||
+        hcchar.epdir != ((ep_addr & 0x80) ? 1u : 0u))
+      continue;
+    if (hcchar.eptype != USB_DWC_XFER_TYPE_BULK && hcchar.eptype != USB_DWC_XFER_TYPE_INTR) continue;
+    if (hcchar.chena) { n = -2; break; }
+    usb_dwc_ll_hctsiz_set_pid(ch, 0);
+    n++;
+  }
+  return n;
+#else
+  return -1;
+#endif
+}
+
+// Send a real CLEAR_FEATURE(ENDPOINT_HALT) to the device from the bridge itself
+// (for halts the client never sees: early-ACK bulk OUT). Uses its own control
+// transfer and semaphore, so it may run on the bulk OUT task. Then resets the
+// host pipe (halt, flush, toggle -> DATA0, clear) to match the device.
+static SemaphoreHandle_t s_clear_halt_sem = nullptr;
+static usb_transfer_t   *s_clear_halt_xfer = nullptr;
+static void clear_halt_cb(usb_transfer_t *t) { if (s_clear_halt_sem) xSemaphoreGive(s_clear_halt_sem); }
+static bool clear_halt_on_device(uint8_t ep_addr) {
+  if (!usb_device_hdl || !g_usb_pipes_active || !usb_client_hdl) return false;
+  if (!s_clear_halt_sem) s_clear_halt_sem = xSemaphoreCreateBinary();
+  if (!s_clear_halt_xfer && usb_host_transfer_alloc(64, 0, &s_clear_halt_xfer) != ESP_OK) return false;
+  safe_ep_halt(usb_device_hdl, ep_addr);
+  safe_ep_flush(usb_device_hdl, ep_addr);
+  vTaskDelay(pdMS_TO_TICKS(20));
+  const uint8_t setup[8] = {0x02, 0x01, 0x00, 0x00, ep_addr, 0x00, 0x00, 0x00};
+  memcpy(s_clear_halt_xfer->data_buffer, setup, 8);
+  s_clear_halt_xfer->num_bytes = 8;
+  s_clear_halt_xfer->device_handle = usb_device_hdl;
+  s_clear_halt_xfer->bEndpointAddress = 0;
+  s_clear_halt_xfer->callback = clear_halt_cb;
+  s_clear_halt_xfer->context = nullptr;
+  s_clear_halt_xfer->timeout_ms = 1000;
+  xSemaphoreTake(s_clear_halt_sem, 0);
+  bool ok = usb_host_transfer_submit_control(usb_client_hdl, s_clear_halt_xfer) == ESP_OK &&
+            xSemaphoreTake(s_clear_halt_sem, pdMS_TO_TICKS(1000)) == pdTRUE &&
+            s_clear_halt_xfer->status == USB_TRANSFER_STATUS_COMPLETED;
+  int nreset = reset_host_toggle(usb_device_hdl, ep_addr);
+  safe_ep_clear(usb_device_hdl, ep_addr);
+  ESP_LOGW(TAG, "ep 0x%02X: sent CLEAR_FEATURE(ENDPOINT_HALT) to the device (%s), host toggle->DATA0 on %d channel(s)",
+           ep_addr, ok ? "ok" : "FAILED", nreset);
+  return ok;
 }
 
 // ── Async URB Response Pipeline ───────────────────────────────────────────
@@ -550,7 +782,13 @@ struct UrbResponse {
   int32_t         status;     // 0 = success, negative errno = error
   usb_transfer_t *transfer;   // non-null on success: drain sends data_buffer[0..data_len] then frees
   uint32_t        data_len;   // actual bytes to send (already clamped to max_len)
+  uint32_t        dropped;    // [DATALOSS] bytes the device sent beyond max_len (discarded)
+  uint32_t        max_len;    // host's requested length, for the log
 };
+
+// [DATALOSS] diagnostics: bytes that arrived in an async bulk IN transfer the host had already UNLINKed.
+static volatile uint32_t g_unlinked_in_bytes = 0;
+static volatile uint32_t g_unlinked_in_xfers = 0;
 
 struct PendingInEntry {
   uint32_t        seqnum;
@@ -560,11 +798,16 @@ struct PendingInEntry {
   usb_transfer_t *transfer;   // used by UNLINK to orphan in-flight transfer
 };
 
-static constexpr int    kPendingInTableSize     = 16;
+// Linux cdc_acm keeps 16 bulk-IN reads pending per CDC port at all times (plus
+// the notification and any HID interrupt-IN URBs), so 16 slots overflowed with
+// a CircuitPython board attached. Must be >= every IN URB a client keeps queued.
+static constexpr int    kPendingInTableSize     = 64;
 static PendingInEntry   s_pending_in_table[kPendingInTableSize];
 static SemaphoreHandle_t s_pending_in_mutex     = nullptr;
 
-static constexpr int    kUrbResponseQueueDepth  = 32;
+// >= kPendingInTableSize: an endpoint flush (UNLINK) completes every pending IN
+// on it at once, and a response that doesn't fit in the queue is lost for good.
+static constexpr int    kUrbResponseQueueDepth  = kPendingInTableSize;
 static QueueHandle_t    s_urb_response_queue    = nullptr;
 
 // ── Isochronous (audio) pipeline ────────────────────────────────────────────
@@ -620,6 +863,16 @@ static uint32_t          s_iso_stat_urbs = 0, s_iso_stat_err = 0, s_iso_stat_las
 
 static inline uint8_t iso_slot(uint8_t ep_addr) { return (ep_addr & 0x0F) | ((ep_addr & 0x80) ? 16 : 0); }
 
+// Alt setting currently selected on each interface (index = bInterfaceNumber & 0x0F),
+// as set by forwarded SET_INTERFACE requests; 0 after enumeration / SET_CONFIGURATION.
+// The endpoint table holds the endpoints of every alt, and the same address often
+// has a different wMaxPacketSize / bInterval in each alt (UVC video, UAC sample
+// rates), so iso transfers must use the entry of the active alt.
+static uint8_t g_iface_cur_alt[16] = {};
+// ESP-IDF schedules one iso transfer as packets x interval (micro)frames in a
+// 64-entry list with 3 kept as margin; more trips an assert in _buffer_fill_isoc().
+static constexpr int kIsoSchedFrames = 64 - 3;
+
 // Runs in the USB host client task: hand the transfer to the TCP task, nothing else.
 static void iso_transfer_cb(usb_transfer_t *t) {
   if (!s_iso_done_queue || xQueueSend(s_iso_done_queue, &t, 0) != pdTRUE) {
@@ -641,8 +894,20 @@ static usb_transfer_t *iso_acquire(size_t bytes, int n) {
   usb_transfer_t *t = nullptr;
   // Round up so the same transfer can be reused when packet sizes vary (44.1 kHz).
   size_t cap = (bytes + 511) & ~(size_t)511;
-  if (usb_host_transfer_alloc(cap, n, &t) != ESP_OK) return nullptr;
-  return t;
+  if (usb_host_transfer_alloc(cap, n, &t) == ESP_OK) return t;
+  // Out of internal DMA memory: idle transfers of other sizes (another alt
+  // setting, an earlier session) hold it. Free them all and try once more.
+  if (s_iso_free_n > 0) {
+    while (s_iso_free_n > 0) usb_host_transfer_free(s_iso_free[--s_iso_free_n]);
+    if (usb_host_transfer_alloc(cap, n, &t) == ESP_OK) return t;
+  }
+  static uint32_t s_alloc_fail = 0;
+  if (s_alloc_fail++ % 100 == 0)
+    ESP_LOGW(TAG, "[ISO] no DMA memory for a %u B x %d-packet transfer (DMA free %u, largest %u; %lu times)",
+             (unsigned)cap, n, (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL),
+             (unsigned long)s_alloc_fail);
+  return nullptr;
 }
 
 static void iso_release(usb_transfer_t *t) {
@@ -652,6 +917,139 @@ static void iso_release(usb_transfer_t *t) {
 
 static void iso_free_all() {
   while (s_iso_free_n > 0) usb_host_transfer_free(s_iso_free[--s_iso_free_n]);
+}
+
+
+// ── Isochronous IN read-ahead (USB audio capture) ──────────────────────────
+// A microphone sends one packet per (micro)frame and drops whatever the host
+// does not poll for. Linux snd-usb-audio keeps only 12 capture URBs of one
+// packet (1 ms) each in flight on a High-Speed device, so over Wi-Fi (~20 ms
+// per URB round trip) only ~60 % of the stream was polled: recordings came out
+// short, i.e. played back too fast. Instead the board polls the capture
+// endpoint continuously with its own transfers (resubmitted from the callback),
+// buffers the packets, and answers the client's URBs from that buffer. Each
+// client packet is filled with as many whole device packets as fit in its
+// length (wMaxPacketSize is usually ~2 ms of audio, a device packet 1 ms), so
+// 12 URBs in flight carry ~24 ms and the client keeps up with the stream.
+// Only for IN iso endpoints of audio-class (01) interfaces; video devices
+// buffer on their own and use the direct path.
+static constexpr int kRaSlots   = 512;   // device packets buffered (~0.5 s at 1 kHz)
+static constexpr int kRaXfers   = 4;     // board-owned transfers kept in flight
+static constexpr int kRaMaxPend = 48;    // client URBs waiting for data
+struct IsoRa {
+  volatile bool active{false};
+  uint8_t  ep_addr{0};
+  uint16_t mps{0};
+  uint8_t  ppt{0};                       // packets per board transfer
+  volatile int inflight{0};              // board transfers in flight (atomic ops)
+  uint8_t *ring{nullptr};
+  size_t   ring_bytes{0};
+  uint16_t len[kRaSlots]{};
+  uint32_t head{0}, tail{0};             // packets written / consumed (free-running)
+  uint32_t overflow{0}, dev_pkts{0}, dev_err{0}, delivered{0}, client_urbs{0};
+  uint32_t last_client_ms{0};
+  IsoMeta *pend[kRaMaxPend]{};
+  int      npend{0};
+};
+static IsoRa              s_ra[16];
+static SemaphoreHandle_t  s_ra_mtx = nullptr;
+static uint32_t           s_ra_stat_ms = 0;
+
+static void ra_transfer_cb(usb_transfer_t *t) {
+  IsoRa *r = (IsoRa *)t->context;
+  if (t->status == USB_TRANSFER_STATUS_COMPLETED && s_ra_mtx) {
+    xSemaphoreTake(s_ra_mtx, portMAX_DELAY);
+    size_t off = 0;
+    for (int i = 0; i < t->num_isoc_packets; i++) {
+      const usb_isoc_packet_desc_t &pd = t->isoc_packet_desc[i];
+      if (pd.status == USB_TRANSFER_STATUS_COMPLETED && pd.actual_num_bytes > 0 && r->ring) {
+        if (r->head - r->tail >= (uint32_t)kRaSlots) { r->tail++; r->overflow++; }
+        uint32_t slot = r->head % kRaSlots;
+        uint32_t n = std::min<uint32_t>(pd.actual_num_bytes, r->mps);
+        memcpy(r->ring + (size_t)slot * r->mps, t->data_buffer + off, n);
+        r->len[slot] = n;
+        r->head++;
+        r->dev_pkts++;
+      } else if (pd.status != USB_TRANSFER_STATUS_COMPLETED) {
+        r->dev_err++;
+      }
+      off += pd.num_bytes;
+    }
+    xSemaphoreGive(s_ra_mtx);
+  }
+  if (r->active && (t->status == USB_TRANSFER_STATUS_COMPLETED || t->status == USB_TRANSFER_STATUS_SKIPPED) &&
+      g_usb_pipes_active && usb_device_hdl) {
+    t->num_bytes = (int)r->ppt * r->mps;
+    for (int i = 0; i < t->num_isoc_packets; i++) t->isoc_packet_desc[i].num_bytes = r->mps;
+    if (usb_submit_(t) == ESP_OK) return;
+  }
+  // Last board transfer gone (stopped, device unplugged, submit failure): mark it
+  // stopped so the next client URB starts a fresh read-ahead.
+  if (__atomic_sub_fetch(&r->inflight, 1, __ATOMIC_RELAXED) == 0) r->active = false;
+  usb_host_transfer_free(t);
+}
+
+// Start polling ep_addr (TCP task). False = could not start: use the direct path.
+static bool ra_start(IsoRa *r, uint8_t ep_addr, uint16_t mps, uint32_t ivl) {
+  if (!s_ra_mtx) s_ra_mtx = xSemaphoreCreateMutex();
+  if (!s_ra_mtx || !mps || !usb_device_hdl || !g_usb_pipes_active) return false;
+  if (r->inflight > 0) return false;            // still stopping
+  size_t need = (size_t)kRaSlots * mps;
+  if (r->ring_bytes < need) {
+    heap_caps_free(r->ring);
+    r->ring = (uint8_t *)heap_caps_malloc(need, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    r->ring_bytes = r->ring ? need : 0;
+    if (!r->ring) return false;
+  }
+  r->ep_addr = ep_addr; r->mps = mps;
+  int ppt = kIsoSchedFrames / (int)(ivl ? ivl : 1);
+  r->ppt = (uint8_t)std::max(1, std::min(8, ppt));
+  r->head = r->tail = 0;
+  r->overflow = r->dev_pkts = r->dev_err = r->delivered = r->client_urbs = 0;
+  r->active = true;
+  int started = 0;
+  for (int k = 0; k < kRaXfers; k++) {
+    usb_transfer_t *t = nullptr;
+    if (usb_host_transfer_alloc((size_t)r->ppt * mps, r->ppt, &t) != ESP_OK) break;
+    t->device_handle = usb_device_hdl;
+    t->bEndpointAddress = ep_addr;
+    t->callback = ra_transfer_cb;
+    t->context = r;
+    t->timeout_ms = 0;
+    t->num_bytes = (int)r->ppt * mps;
+    for (int i = 0; i < r->ppt; i++) t->isoc_packet_desc[i].num_bytes = mps;
+    __atomic_add_fetch(&r->inflight, 1, __ATOMIC_RELAXED);
+    if (usb_submit_(t) != ESP_OK) {
+      __atomic_sub_fetch(&r->inflight, 1, __ATOMIC_RELAXED);
+      usb_host_transfer_free(t);
+      break;
+    }
+    started++;
+  }
+  if (started == 0) { r->active = false; return false; }
+  ESP_LOGI(TAG, "[ISO-RA] ep 0x%02X: read-ahead started (%d x %d packets of %u B, interval %lu)",
+           ep_addr, started, r->ppt, (unsigned)mps, (unsigned long)ivl);
+  return true;
+}
+
+// Stop polling (TCP task). Board transfers finish within a few ms and free themselves.
+static void ra_stop(IsoRa *r) {
+  if (!r->active && r->inflight == 0) return;
+  r->active = false;
+  for (int w = 0; w < 100 && r->inflight > 0; w++) vTaskDelay(pdMS_TO_TICKS(2));
+  if (r->inflight > 0)
+    ESP_LOGW(TAG, "[ISO-RA] ep 0x%02X: %d transfers still in flight after stop", r->ep_addr, r->inflight);
+  ESP_LOGI(TAG, "[ISO-RA] ep 0x%02X stopped: device packets %lu (errors %lu), delivered %lu, overflow %lu",
+           r->ep_addr, (unsigned long)r->dev_pkts, (unsigned long)r->dev_err,
+           (unsigned long)r->delivered, (unsigned long)r->overflow);
+  // Waiting client URBs belong to a stopped stream: drop them (the client unlinks
+  // them before changing the alt setting; a dead session never reads them).
+  for (int i = 0; i < r->npend; i++) {
+    IsoMeta *m = r->pend[i];
+    for (int k = 0; k < kIsoLiveMax; k++) if (s_iso_live[k] == m) { s_iso_live[k] = nullptr; break; }
+    free(m);
+  }
+  r->npend = 0;
 }
 
 // Timing diagnostics: measure gap between OUT completion and Windows IN request
@@ -850,6 +1248,12 @@ static void usb_bulk_out_task(void *arg) {
   uint32_t last_progress = 0;
   int32_t  consec_errors[16] = {};  // consecutive XACTERR count per endpoint number
 
+  // Completion-mode URB being assembled from its chunks
+  uint32_t urb_seq = 0;      // seqnum of the URB the current chunks belong to
+  uint32_t urb_done = 0;     // bytes the device accepted so far
+  int32_t  urb_status = 0;   // first error (negative errno), 0 = OK
+  bool     urb_dead = false; // failed or cancelled: skip its remaining chunks
+
   while (true) {
     // Block here — zero CPU usage — until TCP receiver pushes a chunk
     if (xQueueReceive(s_bulk_out_queue, &item, portMAX_DELAY) != pdTRUE) continue;
@@ -861,6 +1265,83 @@ static void usb_bulk_out_task(void *arg) {
     if (item.ep_addr == 0xFF) {
       if (item.data) free(item.data);
       break;  // Poison pill: shut down
+    }
+
+    // ── COMPLETION mode: send the chunk, answer the URB with the real result ──
+    // No timeout of our own (wait on NAKs like a host controller); the client
+    // cancels with UNLINK. No recovery of our own on STALL: the client sees
+    // -EPIPE and sends CLEAR_FEATURE(ENDPOINT_HALT), which is forwarded.
+    if (item.report) {
+      const uint8_t epn = item.ep_addr & 0x0F;
+      if (item.seqnum != urb_seq) {
+        urb_seq = item.seqnum; urb_done = 0; urb_status = 0; urb_dead = false;
+      }
+      if (!urb_dead) {
+        if (out_track_cancelled(item.seqnum)) {
+          urb_dead = true;                         // UNLINKed, or its session is gone
+        } else if (!usb_device_hdl || !g_usb_pipes_active) {
+          urb_status = -19; urb_dead = true;       // -ENODEV
+        } else if (g_out_ep_halted[epn]) {
+          urb_status = -32; urb_dead = true;       // endpoint still halted: -EPIPE
+        } else {
+          g_bulk_out_busy = true;
+          // Publish "on the bus" BEFORE the last cancel check: an UNLINK that
+          // lands after it sees s_out_cur_seq and halts+flushes the endpoint
+          // (if that happens before the submit, the submit fails instead).
+          portENTER_CRITICAL(&s_out_track_mux);
+          s_out_cur_ep = item.ep_addr;
+          s_out_cur_seq = item.seqnum;
+          portEXIT_CRITICAL(&s_out_track_mux);
+          int ret = out_track_cancelled(item.seqnum)
+                        ? -1
+                        : espapi_bulk_out(item.dev_addr, item.ep_addr, item.data, item.length, 0);
+          portENTER_CRITICAL(&s_out_track_mux);
+          s_out_cur_seq = 0;
+          uint8_t unlink_state = s_out_unlink_state;
+          portEXIT_CRITICAL(&s_out_track_mux);
+          if (unlink_state) {
+            // An UNLINK halted (or is halting) this endpoint: wait until its
+            // halt+flush is done, then put the pipe back to ACTIVE (we are the
+            // only submitter on OUT endpoints).
+            for (int w = 0; w < 200 && s_out_unlink_state != 2; w++) vTaskDelay(pdMS_TO_TICKS(1));
+            vTaskDelay(pdMS_TO_TICKS(10));
+            safe_ep_clear(usb_device_hdl, item.ep_addr);
+            s_out_unlink_state = 0;
+          }
+          g_bulk_out_busy = false;
+          if (ret >= 0) {
+            urb_done += (uint32_t)ret;
+            g_job_bytes_out += (uint32_t)ret;
+            g_job_transfers_out += 1;
+            s_last_out_ms = millis();
+          } else if (out_track_cancelled(item.seqnum)) {
+            urb_dead = true;                       // UNLINKed (pipe restored above)
+          } else if (ret == (int)BulkResult::ERROR_STALL) {
+            ESP_LOGW(TAG, "USB OUT ep 0x%02X: STALL after %lu bytes — reporting -EPIPE (seq=%lu)",
+                     item.ep_addr, (unsigned long)urb_done, (unsigned long)item.seqnum);
+            g_out_ep_halted[epn] = true;
+            urb_status = -32; urb_dead = true;
+          } else {
+            ESP_LOGW(TAG, "USB OUT ep 0x%02X: transfer failed after %lu bytes — reporting -EPROTO (seq=%lu)",
+                     item.ep_addr, (unsigned long)urb_done, (unsigned long)item.seqnum);
+            urb_status = -71; urb_dead = true;     // -EPROTO
+          }
+        }
+      }
+      if (item.data) free(item.data);
+      item.data = nullptr;
+      if (item.last && out_track_finish(item.seqnum)) {
+        UrbResponse resp{};
+        resp.seqnum   = item.seqnum;
+        resp.status   = urb_status;
+        resp.transfer = nullptr;
+        resp.data_len = urb_done;   // OUT: bytes the device actually accepted
+        bool sent = false;
+        for (int tries = 0; tries < 20 && s_urb_response_queue && !sent; tries++)
+          sent = xQueueSend(s_urb_response_queue, &resp, pdMS_TO_TICKS(500)) == pdTRUE;
+        if (!sent) ESP_LOGE(TAG, "USB OUT: could not queue RET_SUBMIT for seq=%lu", (unsigned long)item.seqnum);
+      }
+      continue;
     }
 
     if (!usb_device_hdl) {
@@ -897,7 +1378,8 @@ static void usb_bulk_out_task(void *arg) {
         // (10s) to handle the case where DATA1 bulk-OUT completes slowly on the
         // ESP32-S3 DWC2. With 3000ms we were timing out DATA1 transfers that the
         // hardware may have ACKed a bit late, triggering unnecessary recoveries
-        // that bombarded the printer with CLEAR_FEATURE and corrupted its state.
+        // (host-side halt/flush/clear of the pipe — note usb_host_endpoint_clear()
+        // sends no CLEAR_FEATURE to the device) that disturbed the printer.
         // Log scanner command OUT transfers (first 2 bytes, any length)
         if (g_device_bulk_out_ep != 0 && item.ep_addr == g_device_bulk_out_ep
             && item.data && item.length >= 1) {
@@ -907,8 +1389,8 @@ static void usb_bulk_out_task(void *arg) {
                    (unsigned long)(item.length > 2 ? item.length - 2 : 0));
         }
         // During streaming, scanner NAKs OUT (busy sending data on ep 0x81).
-        // Use 60s timeout to avoid triggering halt/flush/clear recovery which
-        // sends CLEAR_FEATURE and disrupts the active scan. The DWC2 retries
+        // Use a long timeout to avoid triggering the halt/flush/clear recovery
+        // and IN drain below, which disrupt the active scan. The DWC2 retries
         // NAKs in hardware at zero CPU cost — scanner accepts between data bursts.
         // After streaming, scanner needs time to finalize (1B 65 end-scan).
         // Use 30s timeout within 30s of last stream, 3s otherwise.
@@ -1043,17 +1525,20 @@ static void usb_bulk_out_task(void *arg) {
       }
     } else if (result == BulkResult::ERROR_STALL) {
       // Genuine STALL: the device halted this endpoint (not buffer-full, which is NAK).
-      // Standard recovery: host must send CLEAR_FEATURE(HALT) to unblock it.
+      // Standard recovery: the host must send CLEAR_FEATURE(HALT) to unblock it.
+      // In early-ACK mode the client already got "success" for this data and will
+      // never send one, so the bridge does it: a real CLEAR_FEATURE to the device
+      // plus a host pipe reset to DATA0. (This used to call only
+      // usb_host_endpoint_clear(), which sends nothing to the device, so the
+      // endpoint stayed halted until the 5-STALL disconnect below.)
       // This should be rare now that we wait patiently on NAKs instead of timing out.
       int ep_idx = item.ep_addr & 0x0F;
       consec_errors[ep_idx]++;
-      ESP_LOGW(TAG, "USB OUT ep 0x%02X: STALL (consecutive=%d) — sending CLEAR_FEATURE",
+      ESP_LOGW(TAG, "USB OUT ep 0x%02X: STALL (consecutive=%d) after early ACK — data lost; clearing the halt",
                item.ep_addr, (int)consec_errors[ep_idx]);
       if (usb_device_hdl) {
-        safe_ep_halt(usb_device_hdl, ep_idx);
-        safe_ep_flush(usb_device_hdl, ep_idx);
         vTaskDelay(pdMS_TO_TICKS(500));           // brief pause, let device settle
-        safe_ep_clear(usb_device_hdl, ep_idx);   // CLEAR_FEATURE(HALT) — unblocks ep
+        clear_halt_on_device(item.ep_addr);       // halt+flush, CLEAR_FEATURE, DATA0, clear
       }
       if (consec_errors[ep_idx] >= 5) {
         ESP_LOGE(TAG, "USB OUT ep 0x%02X: %d consecutive STALLs — endpoint stuck, disconnecting",
@@ -1141,6 +1626,10 @@ static void usb_async_in_callback(usb_transfer_t *transfer) {
 
   if (!entry) {
     // Transfer was UNLINK'd (or double-freed) — return to pool.
+    if (transfer->actual_num_bytes > 0) {
+      __atomic_add_fetch(&g_unlinked_in_bytes, (uint32_t)transfer->actual_num_bytes, __ATOMIC_RELAXED);
+      __atomic_add_fetch(&g_unlinked_in_xfers, 1u, __ATOMIC_RELAXED);
+    }
     pool_release(transfer);
     return;
   }
@@ -1149,10 +1638,15 @@ static void usb_async_in_callback(usb_transfer_t *transfer) {
   resp.seqnum   = entry->seqnum;
   resp.transfer = nullptr;
   resp.data_len = 0;
+  resp.dropped  = 0;
+  resp.max_len  = entry->max_len;
 
   if (transfer->status == USB_TRANSFER_STATUS_COMPLETED) {
     int actual = transfer->actual_num_bytes;
-    if (actual > (int)entry->max_len) actual = (int)entry->max_len;
+    if (actual > (int)entry->max_len) {
+      resp.dropped = (uint32_t)(actual - (int)entry->max_len);
+      actual = (int)entry->max_len;
+    }
     resp.status   = 0;
     resp.transfer = transfer;            // pass ownership to drain
     resp.data_len = (uint32_t)actual;
@@ -1275,7 +1769,34 @@ float USBIPComponent::get_setup_priority() const {
   return setup_priority::AFTER_WIFI;
 }
 
+// ── ESP32-P4: quiesce the HS USB controller before a software restart ─────────
+// esp_restart() on the P4 (IDF 5.5.6 and 6.1-dev esp_system/port/soc/esp32p4/
+// system_internal.c) resets MSPI, the DMAs, UARTs, SDMMC and crypto before the
+// CPU reset, but NOT the USB OTG controllers. On the Metro P4 Hydra (v0.1 silicon)
+// ~1 in 7 software restarts (Restart switch, OTA) stopped in the mask ROM right
+// after "Core1 Saved PC", before it touched flash; only the reset button helped.
+// Suspect: the HS DWC core, an AHB master with its own DMA, still running through
+// the CPU reset. Mask its interrupt, wait (bounded) for its AHB master to go idle,
+// soft-reset the core, then pulse the controller + UTMI PHY peripheral reset.
+#if CONFIG_IDF_TARGET_ESP32P4
+#include "hal/usb_utmi_ll.h"
+#include "esp_rom_sys.h"
+static void usbip_quiesce_usb_on_restart() {
+  if (!_usb_utmi_ll_bus_clock_is_enabled()) return;   // host never installed
+  usb_dwc_dev_t *dev = &USB_DWC_HS;
+  dev->gahbcfg_reg.glbllntrmsk = 0;
+  for (int i = 0; i < 1000 && !dev->grstctl_reg.ahbidle; i++) esp_rom_delay_us(10);
+  dev->grstctl_reg.csftrst = 1;
+  for (int i = 0; i < 1000 && dev->grstctl_reg.csftrst && !dev->grstctl_reg.csftrstdone; i++)
+    esp_rom_delay_us(10);
+  _usb_utmi_ll_reset_register();
+}
+#endif
+
 void USBIPComponent::setup() {
+#if CONFIG_IDF_TARGET_ESP32P4
+  esp_register_shutdown_handler(usbip_quiesce_usb_on_restart);
+#endif
   // Report where the main loop was stuck before a watchdog reset
   if (s_rtc_stall_magic == 0x5747A11u) {
     ESP_LOGE("stall", "PREVIOUS BOOT: main loop was stuck %lu ms at usbip_component.cpp:%lu",
@@ -1406,13 +1927,22 @@ void USBIPComponent::usb_hw_install_() {
   // packets). Give periodic TX 384 B, non-periodic TX 128 B (2 bulk packets)
   // and the rest to RX.
   // GHWCFG3 reads 0 until the USB peripheral is clocked (inside usb_host_install),
-  // so use the S3's documented value: 200 lines (GHWCFG3 = 0x00C804B5 on the bench).
+  // so use the documented usable depth per target: S3 = 200 lines (GHWCFG3 =
+  // 0x00C804B5 on the bench); P4 High-Speed controller = 896 of 1024 lines
+  // (same figure as ESPHome's usb_host FIFO_GEOMETRY).
   // Only applied when usb_audio is enabled in the YAML; otherwise the IDF
   // default split is kept, so printers and scanners behave exactly as before.
+#if CONFIG_IDF_TARGET_ESP32P4
+  // HS: non-periodic TX holds 2 x 512 B bulk packets; periodic TX 1 KB.
+  const uint32_t fifo_depth = 896;
+  const uint32_t ptx_lines = 256, nptx_lines = 256;
+#else
   const uint32_t fifo_depth = 200;
+  const uint32_t ptx_lines = 96, nptx_lines = 32;
+#endif
   uint32_t ptx = 0, nptx = 0, rx = 0;   // all zero = Kconfig default split
   if (this->usb_audio_) {
-    ptx = 96; nptx = 32; rx = fifo_depth - ptx - nptx;
+    ptx = ptx_lines; nptx = nptx_lines; rx = fifo_depth - ptx - nptx;
     g_fifo_info = (fifo_depth << 16) | 1;
     ESP_LOGI(TAG, "USB FIFO (usb_audio): depth=%lu lines -> rx=%lu nptx=%lu ptx=%lu",
              (unsigned long)fifo_depth, (unsigned long)rx, (unsigned long)nptx, (unsigned long)ptx);
@@ -1806,7 +2336,7 @@ void USBIPComponent::loop() {
                  (int)rssi, tcp_status, daemon_status, bout_status,
                  (unsigned)stk_tcp, (unsigned)stk_daemon, (unsigned)stk_bout, (unsigned)stk_httpd);
       } else {
-        ESP_LOGI(TAG, "[HEALTH] last reset reason=%d (4=panic 5=int_wdt 6=task_wdt 7=wdt 9=brownout) usb fifo rx=%lu", (int)esp_reset_reason(), (unsigned long)REG_READ(0x60080024));
+        ESP_LOGI(TAG, "[HEALTH] last reset reason=%d (4=panic 5=int_wdt 6=task_wdt 7=wdt 9=brownout) usb fifo rx=%lu", (int)esp_reset_reason(), (unsigned long)usb_fifo_rx_lines());
         ESP_LOGI(TAG, "[HEALTH] RSSI=%ddBm tasks: tcp=%s daemon=%s bout=%s stk: tcp=%u daemon=%u bout=%u httpd=%u",
                  (int)rssi, tcp_status, daemon_status, bout_status,
                  (unsigned)stk_tcp, (unsigned)stk_daemon, (unsigned)stk_bout, (unsigned)stk_httpd);
@@ -1991,7 +2521,11 @@ bool USBIPComponent::enumerate_device_(uint8_t dev_addr) {
   size_t offset = config_desc->bLength;
   uint8_t interface_idx = 0;
   uint8_t endpoint_idx = 0;
-  uint8_t cur_iface = 0xFF, cur_alt = 0;
+  uint8_t cur_iface = 0xFF, cur_alt = 0, cur_class = 0;
+  memset(g_in_ep_mps, 0, sizeof(g_in_ep_mps));
+  memset(g_out_ep_early_class, 0, sizeof(g_out_ep_early_class));
+  memset(g_iface_cur_alt, 0, sizeof(g_iface_cur_alt));
+  for (int i = 0; i < 16; i++) g_out_ep_halted[i] = false;
 
   while (offset < total_length && endpoint_idx < 16) {
     uint8_t desc_len = desc_ptr[offset];
@@ -2002,6 +2536,7 @@ bool USBIPComponent::enumerate_device_(uint8_t dev_addr) {
     if (desc_type == USB_DESC_INTERFACE && desc_len >= 9) {
       cur_iface = desc_ptr[offset + 2];
       cur_alt = desc_ptr[offset + 3];
+      cur_class = desc_ptr[offset + 5];   // tracked for every alt setting
       // Alternate settings (audio streaming, some scanners) repeat the same
       // interface number; keep one entry per interface (alt 0) for claiming.
       if (cur_alt != 0 || interface_idx >= 8) { offset += desc_len; continue; }
@@ -2022,6 +2557,14 @@ bool USBIPComponent::enumerate_device_(uint8_t dev_addr) {
       this->usb_device_.endpoints[endpoint_idx].attributes = desc_ptr[offset + 3];
       this->usb_device_.endpoints[endpoint_idx].max_packet_size =
           desc_ptr[offset + 4] | (desc_ptr[offset + 5] << 8);
+      if (desc_ptr[offset + 2] & 0x80) {
+        // bits 10:0 = packet size; bits 12:11 = extra HS transactions per microframe
+        g_in_ep_mps[desc_ptr[offset + 2] & 0x0F] =
+            (desc_ptr[offset + 4] | (desc_ptr[offset + 5] << 8)) & 0x7FF;
+      } else if (cur_class == 0x07 || cur_class == 0xFF) {
+        // printer / vendor-specific interface (in any alt): early-ACK in AUTO mode
+        g_out_ep_early_class[desc_ptr[offset + 2] & 0x0F] = true;
+      }
       this->usb_device_.endpoints[endpoint_idx].interval = desc_ptr[offset + 6];
       this->usb_device_.endpoints[endpoint_idx].iface = cur_iface;
       this->usb_device_.endpoints[endpoint_idx].alt = cur_alt;
@@ -2043,11 +2586,15 @@ bool USBIPComponent::enumerate_device_(uint8_t dev_addr) {
   usb_device_info_t dev_info;
   err = usb_host_device_info(usb_device_hdl, &dev_info);
   if (err == ESP_OK) {
-    // ESP-IDF uses: USB_SPEED_LOW=0, USB_SPEED_FULL=1
+    // ESP-IDF uses: USB_SPEED_LOW=0, USB_SPEED_FULL=1, USB_SPEED_HIGH=2 (P4 HS port)
     // Linux USB/IP uses: USB_SPEED_LOW=1, USB_SPEED_FULL=2, USB_SPEED_HIGH=3
+    // Reporting the real speed matters: Linux vhci must put a HS device (bulk
+    // MPS 512) on a HS port, or it rejects/clamps the 512-byte endpoints.
     if (dev_info.speed == 0) {  // ESP-IDF USB_SPEED_LOW
       this->usb_device_.speed = USBIP_SPEED_LOW;
-    } else {  // ESP-IDF USB_SPEED_FULL or higher
+    } else if (dev_info.speed == 2) {  // ESP-IDF USB_SPEED_HIGH
+      this->usb_device_.speed = USBIP_SPEED_HIGH;
+    } else {  // ESP-IDF USB_SPEED_FULL
       this->usb_device_.speed = USBIP_SPEED_FULL;
     }
     ESP_LOGD(TAG, "Device speed: ESP-IDF=%d -> USBIP=%lu",
@@ -2142,22 +2689,27 @@ bool USBIPComponent::enumerate_device_(uint8_t dev_addr) {
     // Pipes are now ACTIVE — allow halt/flush/clear from this point on.
     g_usb_pipes_active = true;
 
-    // Reset DATA toggle to DATA0 on all bulk endpoints (both host-side pipe and
-    // device-side via CLEAR_FEATURE). Without this, if the previous USB/IP session
-    // ended mid-cycle the device retains its DATA toggle state (e.g. ep=0x81 at
-    // DATA1) while the newly-created DWC2 pipes start at DATA0, causing a silent
-    // mismatch that drops the first 02020100 response.
+    // Halt + clear every bulk pipe so each starts the session ACTIVE with an
+    // empty queue. NOTE: this does NOT reset any DATA toggle. Earlier comments
+    // here said it sent CLEAR_FEATURE and reset both sides to DATA0; it does
+    // neither: usb_host_endpoint_clear() only changes the pipe state (no USB
+    // request) and the DWC channel keeps its PID. That is fine: the pipes live
+    // as long as the interface is claimed (until the device is unplugged), so
+    // host and device toggles stay in step across sessions. Requests that
+    // reset the device's toggles reset the host side too: SET_CONFIGURATION and
+    // SET_INTERFACE (interfaces re-claimed -> new pipes at DATA0) and
+    // CLEAR_FEATURE(ENDPOINT_HALT) (forwarded + reset_host_toggle()).
     // IMPORTANT: usb_host_endpoint_clear requires the pipe to be in HALTED state
     // first — calling it on an ACTIVE pipe is undefined behavior.
-    ESP_LOGD(TAG, "Resetting DATA toggles on all bulk endpoints...");
+    ESP_LOGD(TAG, "Halting/clearing all bulk pipes (no toggle change)...");
     for (uint8_t i = 0; i < this->usb_device_.num_endpoints && i < 16; i++) {
       uint8_t ep   = this->usb_device_.endpoints[i].address;
       uint8_t attr = this->usb_device_.endpoints[i].attributes;
       if ((attr & 0x03) == 0x02) {  // bulk endpoint
         safe_ep_halt(usb_device_hdl, ep);   // ACTIVE → HALTED (required before clear)
         vTaskDelay(pdMS_TO_TICKS(5));        // allow pipe state to settle
-        safe_ep_clear(usb_device_hdl, ep);  // CLEAR_FEATURE + HALTED → ACTIVE @ DATA0
-        ESP_LOGD(TAG, "  ep=0x%02X → DATA0", ep);
+        safe_ep_clear(usb_device_hdl, ep);  // HALTED → ACTIVE (host only, toggle kept)
+        ESP_LOGD(TAG, "  ep=0x%02X halted+cleared", ep);
       }
     }
   }
@@ -2246,9 +2798,13 @@ void USBIPComponent::init_printer_device_() {
   printer_initialized = true;
 }
 
+void USBIPComponent::set_bulk_out_ack(uint8_t mode) { g_bulk_out_ack = mode <= 2 ? mode : (uint8_t) BULK_OUT_ACK_AUTO; }
+
 void USBIPComponent::dump_config() {
   ESP_LOGCONFIG(TAG, "USB/IP Component:");
   ESP_LOGCONFIG(TAG, "  Port: %d", this->port_);
+  ESP_LOGCONFIG(TAG, "  Bulk OUT ack: %s", g_bulk_out_ack == BULK_OUT_ACK_EARLY ? "early"
+                : g_bulk_out_ack == BULK_OUT_ACK_COMPLETION ? "completion" : "auto (early for printer/vendor interfaces)");
   ESP_LOGCONFIG(TAG, "  USB Host initialized: %s", this->usb_host_initialized_ ? "yes" : "no");
   if (this->usb_device_.connected) {
     ESP_LOGCONFIG(TAG, "  USB Device: VID=%04X PID=%04X Class=%02X",
@@ -2607,6 +3163,36 @@ bool USBIPComponent::handle_urb_() {
       }
     }
 
+    // Completion-mode bulk OUT not answered yet (queued, or on the bus): cancel
+    // it. The bulk OUT task then sends no RET_SUBMIT for it. If it is on the
+    // bus now, halt+flush the endpoint so the transfer ends (CANCELED); the
+    // bulk OUT task puts the pipe back to ACTIVE. If it already finished, the
+    // entry is gone: fall through, the RET_SUBMIT is drained first and the
+    // UNLINK answered -ENOENT like any completed URB.
+    if (out_track_cancel(target_seqnum)) {
+      bool on_bus = false;
+      uint8_t bus_ep = 0;
+      portENTER_CRITICAL(&s_out_track_mux);
+      if (s_out_cur_seq == target_seqnum) { on_bus = true; bus_ep = s_out_cur_ep; s_out_unlink_state = 1; }
+      portEXIT_CRITICAL(&s_out_track_mux);
+      if (on_bus) {
+        if (g_usb_pipes_active && usb_device_hdl) {
+          safe_ep_halt(usb_device_hdl, bus_ep);
+          safe_ep_flush(usb_device_hdl, bus_ep);
+        }
+        s_out_unlink_state = 2;
+      }
+      ESP_LOGW(TAG, "UNLINK: cancelled bulk OUT seq=%lu (no RET_SUBMIT will follow)",
+               (unsigned long)target_seqnum);
+      USBIPRetUnlink r;
+      memset(&r, 0, sizeof(r));
+      r.command = htonl_(USBIP_RET_UNLINK);
+      r.seqnum = htonl_(seqnum);
+      r.status = htonl_((uint32_t)-104);   // -ECONNRESET: cancelled
+      this->write_bytes_(reinterpret_cast<uint8_t *>(&r), sizeof(r));
+      return true;
+    }
+
     uint8_t cancel_ep = 0;
     if (s_pending_in_mutex) xSemaphoreTake(s_pending_in_mutex, portMAX_DELAY);
     for (int i = 0; i < kPendingInTableSize; i++) {
@@ -2646,13 +3232,17 @@ bool USBIPComponent::handle_urb_() {
     // flush: cancels the queued transfer — fires CANCELLED callback in USB daemon
     //        which calls usb_host_transfer_free (context already nullptr, no-op).
     // clear: returns pipe to ACTIVE so the next IN can be submitted immediately.
-    //        Also sends CLEAR_FEATURE to the device, resetting its ep toggle to
-    //        DATA0 — acceptable since the abandoned cycle was incomplete anyway.
+    //        Nothing is sent to the device and the DATA toggle is unchanged on
+    //        both sides (usb_host_endpoint_clear only changes the pipe state;
+    //        the channel keeps its PID, which tracks every ACKed packet).
     if (cancel_ep && g_usb_pipes_active && usb_device_hdl) {
       safe_ep_halt(usb_device_hdl, cancel_ep);
       safe_ep_flush(usb_device_hdl, cancel_ep);
       vTaskDelay(pdMS_TO_TICKS(20));   // give USB daemon time to fire CANCELLED cb
       safe_ep_clear(usb_device_hdl, cancel_ep);
+      ESP_LOGW(TAG, "[DATALOSS] UNLINK seq=%lu ep=0x%02X: host pipe halt/flush/clear; unlinked IN totals so far: %lu xfers, %lu bytes discarded",
+               (unsigned long)target_seqnum, cancel_ep,
+               (unsigned long)g_unlinked_in_xfers, (unsigned long)g_unlinked_in_bytes);
       ESP_LOGD(TAG, "UNLINK: ep=0x%02X halted+flushed+cleared — DWC2 queue drained", cancel_ep);
     }
 
@@ -2864,25 +3454,73 @@ bool USBIPComponent::handle_control_transfer_(uint32_t seqnum, const uint8_t *se
     uint8_t iface_num = wIndex & 0xFF;
     ESP_LOGI(TAG, "SET_INTERFACE(%d, %d) - forwarding to device", iface_num, alt_setting);
 
-    // Audio streaming: the endpoints only exist in the non-zero alt setting, so
-    // the host library must claim that alt to open pipes for them. Release the
-    // old alt (after stopping its in-flight transfers), switch the device, claim.
-    bool is_audio = false;
-    for (uint8_t i = 0; i < this->usb_device_.num_interfaces && i < 8; i++)
-      if (this->usb_device_.interfaces[i].interface_number == iface_num &&
-          this->usb_device_.interfaces[i].interface_class == 0x01) is_audio = true;
-    if (is_audio && usb_device_hdl) {
+    // Isochronous streaming (UAC audio, UVC video): the endpoints only exist in
+    // the non-zero alt settings, so the host library must claim that alt to open
+    // pipes for them. Release the old alt (after stopping its in-flight
+    // transfers: halt/flush on a running iso pipe is not safe), switch the
+    // device, claim. Interfaces with an iso endpoint in any alt take this path.
+    bool has_iso = false;
+    for (uint8_t i = 0; i < this->usb_device_.num_endpoints && i < 16; i++)
+      if (this->usb_device_.endpoints[i].iface == iface_num &&
+          (this->usb_device_.endpoints[i].attributes & 0x03) == 0x01) has_iso = true;
+    if (has_iso && usb_device_hdl) {
       this->iso_stop_interface_(iface_num);
+      iso_free_all();   // idle transfers are sized for the old alt: give the DMA memory back
       esp_err_t rel = usb_host_interface_release(usb_client_hdl, usb_device_hdl, iface_num);
       bool sent = send_set_interface(iface_num, alt_setting);
       esp_err_t cl = usb_host_interface_claim(usb_client_hdl, usb_device_hdl, iface_num, alt_setting);
-      ESP_LOGI(TAG, "[AUDIO] interface %d -> alt %d (release=%s set=%s claim=%s)", iface_num, alt_setting,
+      if (cl == ESP_OK) g_iface_cur_alt[iface_num & 0x0F] = alt_setting;
+      ESP_LOGI(TAG, "[ISO] interface %d -> alt %d (release=%s set=%s claim=%s)", iface_num, alt_setting,
                esp_err_to_name(rel), sent ? "ok" : "fail", esp_err_to_name(cl));
+      for (uint8_t i = 0; cl == ESP_OK && i < this->usb_device_.num_endpoints && i < 16; i++) {
+        const EndpointInfo &e = this->usb_device_.endpoints[i];
+        if (e.iface == iface_num && e.alt == alt_setting && (e.attributes & 0x03) == 0x01 &&
+            (e.max_packet_size >> 11) & 0x03)
+          ESP_LOGW(TAG, "[ISO] ep 0x%02X alt %d is high-bandwidth (%d x %d B per microframe): ESP-IDF does "
+                   "not support that, expect errors - pick a smaller alt setting", e.address, alt_setting,
+                   ((e.max_packet_size >> 11) & 0x03) + 1, e.max_packet_size & 0x7FF);
+      }
       this->send_urb_response_(seqnum, (sent || cl == ESP_OK) ? 0 : -32, nullptr, 0);
       return true;
     }
 
-    bool fwd_ok = send_set_interface(iface_num, alt_setting);
+    // DATA toggle resync. SET_INTERFACE resets the device's toggles on every
+    // endpoint of the interface to DATA0 (USB 2.0 9.1.1.5). ESP-IDF keeps each
+    // bulk pipe's toggle in its DWC channel (HCTSIZ.PID, carried across transfers)
+    // and has no API to reset it: usb_host_endpoint_clear() only re-activates the
+    // pipe. Only a new pipe starts at DATA0 (usb_dwc_ll_hctsiz_init on channel
+    // alloc), so release + re-claim the interface around the request. Without
+    // this the host's toggle can disagree with the device's, and the device's
+    // next packet is ACKed and silently dropped as a "duplicate" (for OUT, the
+    // device drops ours). Seen on the P4 with the Brother DCP-L2640DW: ipp-usb
+    // sends SET_INTERFACE(0,1)/(1,1) at start, and the first eSCL reply vanished.
+    bool fwd_ok = false;
+    if (usb_device_hdl) {
+      uint8_t done_eps[16]; int nd = 0;
+      for (uint8_t i = 0; i < this->usb_device_.num_endpoints && i < 16; i++) {
+        uint8_t epa = this->usb_device_.endpoints[i].address;
+        if (this->usb_device_.endpoints[i].iface != iface_num) continue;
+        if (this->usb_device_.endpoints[i].alt != g_iface_cur_alt[iface_num & 0x0F]) continue;  // no pipe open
+        bool seen = false;
+        for (int k = 0; k < nd; k++) if (done_eps[k] == epa) seen = true;
+        if (seen) continue;
+        done_eps[nd++] = epa;
+        safe_ep_halt(usb_device_hdl, epa);
+        safe_ep_flush(usb_device_hdl, epa);
+      }
+      vTaskDelay(pdMS_TO_TICKS(20));   // let the daemon retire flushed transfers
+      esp_err_t rel = usb_host_interface_release(usb_client_hdl, usb_device_hdl, iface_num);
+      fwd_ok = send_set_interface(iface_num, alt_setting);
+      esp_err_t cl = usb_host_interface_claim(usb_client_hdl, usb_device_hdl, iface_num, alt_setting);
+      g_iface_cur_alt[iface_num & 0x0F] = (cl == ESP_OK) ? alt_setting : 0;
+      if (cl != ESP_OK && alt_setting != 0)
+        cl = usb_host_interface_claim(usb_client_hdl, usb_device_hdl, iface_num, 0);
+      ESP_LOGI(TAG, "SET_INTERFACE(%d, %d): release=%s set=%s claim=%s (host pipes back at DATA0)",
+               iface_num, alt_setting, esp_err_to_name(rel), fwd_ok ? "ok" : "STALL/fail",
+               esp_err_to_name(cl));
+      this->send_urb_response_(seqnum, 0, nullptr, 0);
+      return true;
+    }
     if (!fwd_ok) {
       // Device STALL'd or failed — fall back to release/re-claim
       ESP_LOGW(TAG, "SET_INTERFACE(%d, %d) failed/STALL — using release/re-claim fallback",
@@ -2900,12 +3538,18 @@ bool USBIPComponent::handle_control_transfer_(uint32_t seqnum, const uint8_t *se
     return true;
   }
 
-  // Intercept CLEAR_FEATURE(ENDPOINT_HALT) - also clear ESP-IDF's internal endpoint state
-  // Without this, ESP-IDF rejects subsequent transfers with ESP_ERR_INVALID_STATE
+  // CLEAR_FEATURE(ENDPOINT_HALT): reset ESP-IDF's pipe AND forward the request.
+  // Host side: halt + flush (ESP-IDF rejects transfers on a HALTED pipe with
+  // ESP_ERR_INVALID_STATE), reset the channel's DATA toggle to DATA0, re-activate.
+  // Device side: the request must reach the device. It used to be answered
+  // locally, so a device that had STALLed an endpoint (USB mass storage does this
+  // routinely, e.g. for an unsupported MODE SENSE page) stayed halted forever: the
+  // Linux kernel's BOT reset recovery could never succeed ("No medium found").
+  // A non-halted device just resets its toggle to DATA0, which now matches ours.
   if (bRequest == USB_REQ_CLEAR_FEATURE && !(bmRequestType & 0x80) &&
-      (bmRequestType & 0x1F) == 0x02 && wValue == 0x0000) {
+      (bmRequestType & 0x1F) == 0x02 && wValue == 0x0000 && (wIndex & 0x0F) != 0) {
     uint8_t target_ep = wIndex & 0xFF;
-    ESP_LOGD(TAG, "CLEAR_FEATURE(ENDPOINT_HALT) on ep 0x%02X", target_ep);
+    int nreset = -1;
     // MUST halt first, then flush, then clear. Without halt, flush throws
     // ESP_ERR_INVALID_STATE because the endpoint is still active.
     if (usb_device_hdl) {
@@ -2913,11 +3557,13 @@ bool USBIPComponent::handle_control_transfer_(uint32_t seqnum, const uint8_t *se
       vTaskDelay(pdMS_TO_TICKS(10));
       safe_ep_flush(usb_device_hdl, target_ep);
       vTaskDelay(pdMS_TO_TICKS(50));  // Let daemon task process events (no direct call — race!)
+      nreset = reset_host_toggle(usb_device_hdl, target_ep);
       safe_ep_clear(usb_device_hdl, target_ep);
     }
-    // Respond success directly — don't forward to device (it may NAK)
-    this->send_urb_response_(seqnum, 0, nullptr, 0);
-    return true;
+    if (!(target_ep & 0x80)) g_out_ep_halted[target_ep & 0x0F] = false;  // completion-mode OUT may submit again
+    ESP_LOGI(TAG, "CLEAR_FEATURE(ENDPOINT_HALT) ep 0x%02X: host pipe flushed, toggle->DATA0 on %d channel(s); forwarding to device",
+             target_ep, nreset);
+    // fall through: forwarded to the device by the normal control path below
   }
 
   if (!use_cached) {
@@ -2999,6 +3645,8 @@ bool USBIPComponent::handle_control_transfer_(uint32_t seqnum, const uint8_t *se
           // SET_CONFIGURATION resets device state, so we need to re-claim
           if (bRequest == USB_REQ_SET_CONFIGURATION) {
             ESP_LOGD(TAG, "SET_CONFIGURATION completed, re-claiming interfaces");
+            for (int i = 0; i < 16; i++) g_out_ep_halted[i] = false;  // halts cleared on the device
+            memset(g_iface_cur_alt, 0, sizeof(g_iface_cur_alt));       // every interface back to alt 0
             vTaskDelay(pdMS_TO_TICKS(50));
 
             // Re-claim all interfaces
@@ -3050,6 +3698,45 @@ bool USBIPComponent::handle_control_transfer_(uint32_t seqnum, const uint8_t *se
     }
   }
 
+  // Control OUT with a data stage: actual_length must be the bytes sent (the
+  // whole wLength once the device ACKed the status stage). Answering 0 made
+  // every class SET_CUR fail in Linux ("Failed to set UVC probe control : 0
+  // (exp. 26)"), so uvcvideo could never start a stream.
+  if (!(bmRequestType & 0x80)) {
+    this->send_urb_response_(seqnum, status, nullptr, status == 0 ? wLength : 0);
+    return true;
+  }
+  // UVC PROBE/COMMIT GET_* (class request to a VideoStreaming interface,
+  // VS_PROBE_CONTROL = 1 / VS_COMMIT_CONTROL = 2): cap dwMaxPayloadTransferSize
+  // (bytes 22..25) at the largest single-transaction wMaxPacketSize of the
+  // interface's iso endpoint. Linux uvcvideo picks the smallest alt whose
+  // bandwidth covers it; above that it would pick a high-bandwidth alt (2-3
+  // packets per microframe), which ESP-IDF's host stack cannot run. A smaller alt
+  // works: the camera buffers frame data until it is polled (verified up to
+  // 1280x720 MJPEG on a C270 with 944 B instead of the 3060 B it asks for).
+  if (status == 0 && bmRequestType == 0xA1 && ((wValue >> 8) == 1 || (wValue >> 8) == 2) &&
+      response_data.size() >= 26) {
+    uint8_t vs_if = wIndex & 0xFF;
+    bool is_vs = false;
+    for (uint8_t i = 0; i < this->usb_device_.num_interfaces && i < 8; i++)
+      if (this->usb_device_.interfaces[i].interface_number == vs_if &&
+          this->usb_device_.interfaces[i].interface_class == 0x0E &&
+          this->usb_device_.interfaces[i].interface_subclass == 0x02) is_vs = true;
+    uint32_t cap = 0;
+    for (uint8_t k = 0; is_vs && k < this->usb_device_.num_endpoints && k < 16; k++) {
+      const EndpointInfo &e = this->usb_device_.endpoints[k];
+      if (e.iface == vs_if && (e.attributes & 0x03) == 0x01 && (e.address & 0x80) &&
+          ((e.max_packet_size >> 11) & 0x03) == 0)
+        cap = std::max<uint32_t>(cap, e.max_packet_size & 0x7FF);
+    }
+    uint8_t *p = response_data.data() + 22;
+    uint32_t want = p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24);
+    if (cap && want > cap) {
+      p[0] = cap & 0xFF; p[1] = (cap >> 8) & 0xFF; p[2] = 0; p[3] = 0;
+      ESP_LOGI(TAG, "[ISO] UVC %s: dwMaxPayloadTransferSize %lu -> %lu (largest single-transaction alt)",
+               (wValue >> 8) == 1 ? "PROBE" : "COMMIT", (unsigned long)want, (unsigned long)cap);
+    }
+  }
   this->send_urb_response_(seqnum, status, response_data.data(), response_data.size());
   return true;
 }
@@ -3135,7 +3822,8 @@ bool USBIPComponent::handle_bulk_transfer_(uint32_t seqnum, uint32_t ep, uint32_
     // 1. Malloc into PSRAM (falls back to DRAM if needed)
     // 2. Read TCP data directly into that buffer  
     // 3. Push pointer to s_bulk_out_queue (usb_bulk_out_task owns it)
-    // 4. Fake-ACK to Linux → it sends the next URB immediately
+    // 4. Early-ACK mode: fake-ACK to Linux → it sends the next URB immediately.
+    //    Completion mode: usb_bulk_out_task answers when the device took it all.
     // 5. Return — main loop is FREE, Bulk IN / control URBs still flow
     //
     // If the printer pauses (head cleaning, paper transport, etc.):
@@ -3161,6 +3849,15 @@ bool USBIPComponent::handle_bulk_transfer_(uint32_t seqnum, uint32_t ep, uint32_
     uint32_t remaining = length;
     uint32_t consumed  = 0;
 
+    // COMPLETION mode (see BulkOutAck): the bulk OUT task answers this URB once
+    // the device has taken all of it. A zero-length URB has no chunk to carry
+    // the answer and is still acknowledged here.
+    bool report = length > 0 && out_ep_completion(ep_addr);
+    if (report && !out_track_add(seqnum)) {
+      ESP_LOGW(TAG, "Bulk OUT seq=%lu: completion table full — acknowledging early", (unsigned long)seqnum);
+      report = false;
+    }
+
     while (remaining > 0) {
       // Try 8KB first, fall back to 4KB
       uint32_t chunk = (remaining < 8192) ? remaining : 8192;
@@ -3185,9 +3882,17 @@ bool USBIPComponent::handle_bulk_transfer_(uint32_t seqnum, uint32_t ep, uint32_
           if (!this->read_bytes_(discard_buf, d, 2000)) break;
           to_drain -= d;
         }
-        // Fake-ACK full length — Windows thinks we received it all.
+        // Early-ACK mode: fake-ACK full length — Windows thinks we received it all.
         // The dropped bytes mean a corrupt band, which is bad, but less bad
         // than a TCP stream desync or print job abort.
+        // Completion mode: report the failure; chunks already queued are
+        // skipped (their URB is no longer tracked) and get no second answer.
+        if (report) {
+          out_track_cancel(seqnum);
+          out_track_finish(seqnum);
+          this->send_urb_response_(seqnum, -12, nullptr, 0);  // -ENOMEM
+          return true;
+        }
         this->send_urb_response_(seqnum, 0, nullptr, length);
         return true;
       }
@@ -3210,6 +3915,9 @@ bool USBIPComponent::handle_bulk_transfer_(uint32_t seqnum, uint32_t ep, uint32_
       item.dev_addr = this->usb_device_.dev_addr;
       item.length   = chunk;
       item.data     = copy_data;
+      item.seqnum   = seqnum;
+      item.report   = report;
+      item.last     = (remaining == chunk);
 
       // Poll the queue with short waits so we can feed the task watchdog
       // and detect g_force_disconnect without blocking. Allow up to 30s for
@@ -3242,8 +3950,9 @@ bool USBIPComponent::handle_bulk_transfer_(uint32_t seqnum, uint32_t ep, uint32_
       esp_task_wdt_reset();
     }
 
-    // One URB ACK for all chunks — host sees it as a single completed transfer
-    this->send_urb_response_(seqnum, 0, nullptr, length);
+    // One URB ACK for all chunks — host sees it as a single completed transfer.
+    // Completion mode: the bulk OUT task sends it when the device is done.
+    if (!report) this->send_urb_response_(seqnum, 0, nullptr, length);
     already_acked = true;
     return true;
 
@@ -3319,6 +4028,16 @@ bool USBIPComponent::handle_bulk_transfer_(uint32_t seqnum, uint32_t ep, uint32_
       }
     }
     if (ep_mps == 0) ep_mps = BULK_MPS;  // safety: avoid div-by-zero
+    {
+      // [DATALOSS] diagnostics: a bulk IN request that is not a whole number of
+      // packets gets rounded up; if the device fills the extra, it is discarded.
+      static uint32_t s_odd_len_logs = 0;
+      if (!ep_is_interrupt && (total_req % ep_mps) != 0 && s_odd_len_logs < 20) {
+        s_odd_len_logs++;
+        ESP_LOGW(TAG, "[DATALOSS?] bulk IN ep=0x%02X len=%lu is not a multiple of MPS %lu (seq=%lu)",
+                 ep_addr, (unsigned long)total_req, (unsigned long)ep_mps, (unsigned long)seqnum);
+      }
+    }
 
     // Align dma_alloc to actual endpoint MPS (not hardcoded 64).
     // For interrupt endpoints, request exactly 1 packet to avoid multi-poll stall.
@@ -3372,25 +4091,16 @@ bool USBIPComponent::handle_bulk_transfer_(uint32_t seqnum, uint32_t ep, uint32_
       if (s_pending_in_mutex) xSemaphoreGive(s_pending_in_mutex);
 
       if (!entry) {
-        // Table full (shouldn't happen at normal concurrency) — fall back to
-        // synchronous path so we don't silently drop the response.
-        ESP_LOGW(TAG, "Pending IN table full, using sync for seqnum %lu", (unsigned long)seqnum);
-        // Sync fallback: brief wait then orphan if still pending
-        transfer->num_bytes = dma_alloc;
-        transfer->callback  = usb_transfer_callback;
-        transfer->context   = nullptr;
-        uint32_t seq = prepare_transfer(transfer);
-        (void)seq;
-        esp_err_t err = usb_host_transfer_submit(transfer);
-        if (err == ESP_OK && wait_for_transfer(2000, false)) {
-          int actual = transfer_actual_bytes;
-          if (actual > (int)total_req) actual = (int)total_req;
-          this->send_urb_response_(seqnum, 0, transfer->data_buffer, actual);
-          pool_release(transfer);
-        } else {
-          transfer->context = (void*)(uintptr_t)kOrphanedTransferSeq;
-          this->send_urb_response_(seqnum, 0, nullptr, 0);
-        }
+        // Table full. Answer at once with an error and submit nothing. Submitting
+        // and waiting here would block the TCP task, and a transfer orphaned on
+        // the pipe would later swallow real device data (e.g. lost echo on a
+        // CDC serial console).
+        static uint32_t s_table_full = 0;
+        if (s_table_full++ % 100 == 0)
+          ESP_LOGW(TAG, "Pending IN table full (%d) - failing seqnum %lu ep=0x%02X with -EPROTO (%lu times)",
+                   kPendingInTableSize, (unsigned long)seqnum, ep_addr, (unsigned long)s_table_full);
+        pool_release(transfer);
+        this->send_urb_response_(seqnum, -71, nullptr, 0);  // -EPROTO
         return true;
       }
 
@@ -3399,7 +4109,7 @@ bool USBIPComponent::handle_bulk_transfer_(uint32_t seqnum, uint32_t ep, uint32_
       transfer->callback  = usb_async_in_callback;
       transfer->context   = entry;
 
-      esp_err_t err = usb_host_transfer_submit(transfer);
+      esp_err_t err = usb_submit_(transfer);
       if (err != ESP_OK) {
         ESP_LOGW(TAG, "Async Bulk IN submit failed: %s ep=0x%02X",
                  esp_err_to_name(err), ep_addr);
@@ -3464,12 +4174,12 @@ bool USBIPComponent::handle_bulk_transfer_(uint32_t seqnum, uint32_t ep, uint32_
     {
       uint32_t remaining = total_req - total_sent;
       uint32_t chunk = (remaining < CHUNK_SIZE) ? remaining : CHUNK_SIZE;
-      chunk = ((chunk + BULK_MPS - 1) / BULK_MPS) * BULK_MPS;
+      chunk = ((chunk + ep_mps - 1) / ep_mps) * ep_mps;
       if (chunk > dma_alloc) chunk = dma_alloc;
       transfer->num_bytes = chunk;
       transfer->context = nullptr;
       uint32_t seq = prepare_transfer(transfer);
-      esp_err_t err = usb_host_transfer_submit(transfer);
+      esp_err_t err = usb_submit_(transfer);
       if (err != ESP_OK) {
         ESP_LOGW(TAG, "Bulk IN stream: initial submit failed");
         if (pipe_buf) heap_caps_free(pipe_buf);
@@ -3584,12 +4294,12 @@ bool USBIPComponent::handle_bulk_transfer_(uint32_t seqnum, uint32_t ep, uint32_
       if (has_next) {
         uint32_t remaining = total_req - next_offset;
         uint32_t next_chunk = (remaining < CHUNK_SIZE) ? remaining : CHUNK_SIZE;
-        next_chunk = ((next_chunk + BULK_MPS - 1) / BULK_MPS) * BULK_MPS;
+        next_chunk = ((next_chunk + ep_mps - 1) / ep_mps) * ep_mps;
         if (next_chunk > dma_alloc) next_chunk = dma_alloc;
         transfer->num_bytes = next_chunk;
         transfer->context = nullptr;
         uint32_t seq = prepare_transfer(transfer);
-        esp_err_t err = usb_host_transfer_submit(transfer);
+        esp_err_t err = usb_submit_(transfer);
         if (err != ESP_OK) {
           ESP_LOGW(TAG, "Pipeline: next submit failed at %lu, falling back",
                    (unsigned long)next_offset);
@@ -3649,12 +4359,12 @@ bool USBIPComponent::handle_bulk_transfer_(uint32_t seqnum, uint32_t ep, uint32_
         // Non-pipelined fallback: submit and wait for next chunk
         uint32_t remaining = total_req - total_sent;
         uint32_t chunk = (remaining < CHUNK_SIZE) ? remaining : CHUNK_SIZE;
-        chunk = ((chunk + BULK_MPS - 1) / BULK_MPS) * BULK_MPS;
+        chunk = ((chunk + ep_mps - 1) / ep_mps) * ep_mps;
         if (chunk > dma_alloc) chunk = dma_alloc;
         transfer->num_bytes = chunk;
         transfer->context = nullptr;
         uint32_t seq = prepare_transfer(transfer);
-        esp_err_t err = usb_host_transfer_submit(transfer);
+        esp_err_t err = usb_submit_(transfer);
         if (err != ESP_OK) {
           ESP_LOGW(TAG, "Bulk IN stream submit failed at %lu bytes", (unsigned long)total_sent);
           stream_error = true;
@@ -3771,6 +4481,11 @@ void USBIPComponent::drain_urb_response_queue_() {
       uint8_t ep = resp.transfer->bEndpointAddress;
       ESP_LOGD("usbip", "Bulk IN (async): %lu bytes from ep 0x%02X seqnum=%lu",
                (unsigned long)resp.data_len, ep, (unsigned long)resp.seqnum);
+      if (resp.dropped) {
+        ESP_LOGW("usbip", "[DATALOSS] async IN ep=0x%02X seq=%lu: host asked %lu, device sent %lu -> %lu bytes DISCARDED",
+                 ep, (unsigned long)resp.seqnum, (unsigned long)resp.max_len,
+                 (unsigned long)(resp.data_len + resp.dropped), (unsigned long)resp.dropped);
+      }
       // For ep=0x81: log actual bytes + timing gap since last 1b21 OUT
       if (ep == 0x81 && resp.data_len > 0) {
         uint32_t gap_ms = (s_last_out_ms > 0) ? (millis() - s_last_out_ms) : 0;
@@ -3786,8 +4501,9 @@ void USBIPComponent::drain_urb_response_queue_() {
                                resp.data_len);
       pool_release(resp.transfer);
     } else {
-      // Error path
-      this->send_urb_response_(resp.seqnum, resp.status, nullptr, 0);
+      // No data to send: an IN error (data_len 0), or a completion-mode bulk
+      // OUT answer (status + bytes the device accepted).
+      this->send_urb_response_(resp.seqnum, resp.status, nullptr, resp.data_len);
     }
   }
 }
@@ -3828,6 +4544,9 @@ void USBIPComponent::disconnect_client_() {
   }
   this->client_state_ = CLIENT_STATE_IDLE;
   s_iso_gen++;   // audio URBs still in flight belong to the old session: drop their replies
+  // Completion-mode bulk OUT URBs of this session were never acknowledged:
+  // forget them, so the bulk OUT task skips their queued chunks and answers nothing.
+  out_track_clear_all();
 
   // Clear job state immediately so bulk_out_task stops logging progress
   // for the just-closed session. Must happen BEFORE the queue drain wait,
@@ -3888,11 +4607,12 @@ void USBIPComponent::disconnect_client_() {
   if (s_pending_in_mutex) xSemaphoreGive(s_pending_in_mutex);
 
   // ── Generic endpoint cleanup on disconnect ─────────────────────────────────
-  // Problem: orphaned IN transfers may still be blocking endpoints, and OUT
-  // endpoints may have stale DATA toggle state. Without cleanup, the next
-  // session inherits corrupted toggle state → NAKs and timeouts.
+  // Problem: orphaned IN transfers may still be blocking endpoints (and an OUT
+  // may still be waiting on NAKs). Without cleanup, the next session's first
+  // transfers queue behind them → NAKs and timeouts.
   //
   // Fix: iterate over ALL device endpoints and halt+flush+clear each one.
+  // (Host side only: the DATA toggles are unchanged on both sides.)
   // This is device-agnostic — works for any USB device (printer, scanner,
   // flash drive, receipt printer, etc.)
   if (usb_device_hdl) {
@@ -3901,28 +4621,45 @@ void USBIPComponent::disconnect_client_() {
       xSemaphoreTake(s_espapi_out_sem, pdMS_TO_TICKS(200));
     }
 
+    // Phase 0: let in-flight iso transfers finish (halt/flush on a running iso
+    // pipe is not safe in the HCD); they belong to the old session and are dropped.
+    for (uint8_t i = 0; i < this->usb_device_.num_endpoints && i < 16; i++) {
+      const EndpointInfo &e = this->usb_device_.endpoints[i];
+      if ((e.attributes & 0x03) == 0x01 && e.alt == g_iface_cur_alt[e.iface & 0x0F] &&
+          (s_iso_inflight[iso_slot(e.address)] > 0 ||
+           ((e.address & 0x80) && (s_ra[e.address & 0x0F].active || s_ra[e.address & 0x0F].inflight > 0))))
+        this->iso_stop_interface_(e.iface);   // also stops the capture read-ahead
+    }
+
+    iso_free_all();   // idle iso transfers: return their DMA memory between sessions
+
     // Phase 1: halt+flush endpoints to cancel orphaned transfers.
     // Skip Bulk OUT if it drained cleanly so host and printer DATA toggles stay in sync.
+    // Only endpoints of the active alt settings have pipes (the others would just
+    // log "Get EP handle error" from the host library).
     for (uint8_t i = 0; i < this->usb_device_.num_endpoints && i < 16; i++) {
       uint8_t ep_addr = this->usb_device_.endpoints[i].address;
       uint8_t ep_type = this->usb_device_.endpoints[i].attributes & 0x03;
+      if (this->usb_device_.endpoints[i].alt != g_iface_cur_alt[this->usb_device_.endpoints[i].iface & 0x0F]) continue;
       if (bulk_out_clean && (ep_addr & 0x80) == 0 && ep_type == 0x02) continue;
       safe_ep_halt(usb_device_hdl, ep_addr);
       safe_ep_flush(usb_device_hdl, ep_addr);
     }
     vTaskDelay(pdMS_TO_TICKS(50));  // USB daemon processes cancellation callbacks
 
-    // Phase 2: clear endpoints (resets host DATA toggle)
+    // Phase 2: return all pipes to ACTIVE (host side only: usb_host_endpoint_clear
+    // sends no CLEAR_FEATURE and keeps the DATA toggle — see reset_host_toggle())
     for (uint8_t i = 0; i < this->usb_device_.num_endpoints && i < 16; i++) {
       uint8_t ep_addr = this->usb_device_.endpoints[i].address;
       uint8_t ep_type = this->usb_device_.endpoints[i].attributes & 0x03;
+      if (this->usb_device_.endpoints[i].alt != g_iface_cur_alt[this->usb_device_.endpoints[i].iface & 0x0F]) continue;
       if (bulk_out_clean && (ep_addr & 0x80) == 0 && ep_type == 0x02) continue;
       safe_ep_clear(usb_device_hdl, ep_addr);
     }
     vTaskDelay(pdMS_TO_TICKS(20));
 
     // Phase 3: drain stale IN data from all bulk IN endpoints
-    static uint8_t drain_buf[64];
+    static uint8_t drain_buf[512];  // one HS bulk packet
     for (uint8_t i = 0; i < this->usb_device_.num_endpoints && i < 16; i++) {
       uint8_t ep_addr = this->usb_device_.endpoints[i].address;
       uint8_t ep_type = this->usb_device_.endpoints[i].attributes & 0x03;
@@ -4080,10 +4817,32 @@ bool USBIPComponent::handle_iso_transfer_(uint32_t seqnum, uint32_t ep, uint32_t
   m->acked = false;
 
   // Endpoint max packet size (IN packets must be requested in whole MPS units)
-  uint16_t mps = 0;
-  for (uint8_t k = 0; k < this->usb_device_.num_endpoints; k++)
-    if (this->usb_device_.endpoints[k].address == ep_addr && (this->usb_device_.endpoints[k].attributes & 0x03) == 0x01)
-      mps = std::max<uint16_t>(mps, this->usb_device_.endpoints[k].max_packet_size & 0x7FF);
+  // and service interval, from the endpoint entry of the interface's active alt
+  // (fallback: the largest entry for this address, the old behaviour).
+  uint16_t mps = 0, mps_any = 0;
+  uint32_t ivl = 1;
+  uint8_t ep_iface = 0xFF;
+  for (uint8_t k = 0; k < this->usb_device_.num_endpoints && k < 16; k++) {
+    const EndpointInfo &e = this->usb_device_.endpoints[k];
+    if (e.address != ep_addr || (e.attributes & 0x03) != 0x01) continue;
+    mps_any = std::max<uint16_t>(mps_any, e.max_packet_size & 0x7FF);
+    if (e.alt == g_iface_cur_alt[e.iface & 0x0F]) {
+      ep_iface = e.iface;
+      mps = e.max_packet_size & 0x7FF;
+      ivl = (e.interval >= 1 && e.interval <= 16) ? (1u << (e.interval - 1)) : 1;
+      if (ivl > 64) ivl = 64;
+    }
+  }
+  if (!mps) mps = mps_any;
+  // Longer than one IDF iso schedule: refuse it (answered below as failed
+  // packets) instead of tripping the HCD assert, which reboots the board.
+  const bool too_long = num_packets * ivl > (uint32_t)kIsoSchedFrames;
+  if (too_long) {
+    static uint32_t s_too_long = 0;
+    if (s_too_long++ % 100 == 0)
+      ESP_LOGW(TAG, "[ISO] ep 0x%02X URB of %lu packets x interval %lu > %d (micro)frames: not supported, failing it (%lu times)",
+               ep_addr, (unsigned long)num_packets, (unsigned long)ivl, kIsoSchedFrames, (unsigned long)s_too_long);
+  }
 
   size_t total = 0;
   for (uint32_t i = 0; i < num_packets; i++) {
@@ -4092,9 +4851,36 @@ bool USBIPComponent::handle_iso_transfer_(uint32_t seqnum, uint32_t ep, uint32_t
     total += want;
   }
 
-  usb_transfer_t *t = nullptr;
   bool ready = this->usb_device_.connected && usb_device_hdl && g_usb_pipes_active;
-  if (ready) t = iso_acquire(total ? total : 1, num_packets);
+
+  // Audio capture: answer from the read-ahead buffer (see IsoRa).
+  bool is_audio_if = false;
+  for (uint8_t i = 0; i < this->usb_device_.num_interfaces && i < 8; i++)
+    if (this->usb_device_.interfaces[i].interface_number == ep_iface &&
+        this->usb_device_.interfaces[i].interface_class == 0x01) is_audio_if = true;
+  if (dir_in && is_audio_if && ready && mps && (ep_addr & 0x0F) != 0) {
+    IsoRa *r = &s_ra[ep_addr & 0x0F];
+    if (r->active && r->mps != mps) ra_stop(r);           // alt changed under us
+    uint32_t now = millis();
+    if (r->active && r->npend == 0 && now - r->last_client_ms > 200) {
+      // The client was away (stream re-opened): don't hand it stale audio.
+      xSemaphoreTake(s_ra_mtx, portMAX_DELAY);
+      r->tail = r->head;
+      xSemaphoreGive(s_ra_mtx);
+    }
+    if ((r->active || ra_start(r, ep_addr, mps, ivl)) && r->npend < kRaMaxPend) {
+      r->last_client_ms = now;
+      r->client_urbs++;
+      for (int i = 0; i < kIsoLiveMax; i++) if (!s_iso_live[i]) { s_iso_live[i] = m; break; }
+      r->pend[r->npend++] = m;
+      free(out);
+      this->iso_ra_service_();
+      return true;
+    }
+  }
+
+  usb_transfer_t *t = nullptr;
+  if (ready && !too_long) t = iso_acquire(total ? total : 1, num_packets);
   if (t) {
     t->device_handle = usb_device_hdl;
     t->bEndpointAddress = ep_addr;
@@ -4114,7 +4900,7 @@ bool USBIPComponent::handle_iso_transfer_(uint32_t seqnum, uint32_t ep, uint32_t
       pos += want;
     }
     s_iso_inflight[m->slot]++;
-    esp_err_t err = usb_host_transfer_submit(t);
+    esp_err_t err = usb_submit_(t);
     if (err == ESP_OK) {
       for (int i = 0; i < kIsoLiveMax; i++) if (!s_iso_live[i]) { s_iso_live[i] = m; break; }
       if (!dir_in) {
@@ -4243,6 +5029,7 @@ void USBIPComponent::drain_iso_queue_() {
     ESP_LOGI(TAG, "[AUDIO] iso URBs answered: %lu, packet errors: %lu, underruns: %lu, playback lead %d ms, deferred %u, in flight %d",
              (unsigned long)s_iso_stat_urbs, (unsigned long)s_iso_stat_err, (unsigned long)s_iso_underruns, s_iso_ahead_ms[s_iso_last_slot], (unsigned)s_iso_def_n[s_iso_last_slot], s_iso_inflight[s_iso_last_slot]);
   }
+  this->iso_ra_service_();
   // Top the lead back up: confirm the oldest deferred URBs (in order).
   for (int sl = 0; sl < 32; sl++) {
     while (s_iso_def_n[sl] > 0 && s_iso_ahead_ms[sl] < s_iso_lead_target[sl]) {
@@ -4283,6 +5070,10 @@ void USBIPComponent::iso_stop_interface_(uint8_t iface_num) {
     const EndpointInfo &e = this->usb_device_.endpoints[k];
     if (e.iface != iface_num || (e.attributes & 0x03) != 0x01) continue;
     uint8_t slot = iso_slot(e.address);
+    if (e.address & 0x80) {
+      IsoRa *r = &s_ra[e.address & 0x0F];
+      if (r->active || r->inflight > 0 || r->npend > 0) ra_stop(r);
+    }
     // Linux has stopped submitting (it unlinks first); in-flight iso URBs finish
     // on their own within a few 1 ms frames. Wait for them instead of halting
     // the pipe (halt/flush on a running iso pipe is not safe in the HCD).
@@ -4294,6 +5085,74 @@ void USBIPComponent::iso_stop_interface_(uint8_t iface_num) {
       ESP_LOGW(TAG, "[AUDIO] ep 0x%02X still has %d iso URBs in flight", e.address, s_iso_inflight[slot]);
   }
   this->drain_iso_queue_();
+}
+
+// Answer waiting capture URBs from the read-ahead buffers (TCP task).
+void USBIPComponent::iso_ra_service_() {
+  if (!s_ra_mtx) return;
+  for (int e = 1; e < 16; e++) {
+    IsoRa *r = &s_ra[e];
+    while (r->npend > 0) {
+      IsoMeta *m = r->pend[0];
+      bool drop = m->unlinked || m->gen != s_iso_gen || this->client_fd_ < 0;
+      if (!drop) {
+        xSemaphoreTake(s_ra_mtx, portMAX_DELAY);
+        uint32_t avail = r->head - r->tail;
+        if (avail < m->n) { xSemaphoreGive(s_ra_mtx); break; }   // wait for more audio
+        // Plan: per client packet, whole device packets while they fit.
+        uint32_t take[64], bytes[64], t = r->tail, total = 0;
+        for (uint32_t i = 0; i < m->n; i++) {
+          take[i] = 0; bytes[i] = 0;
+          while (t != r->head) {
+            uint32_t l = r->len[t % kRaSlots];
+            if (bytes[i] + l > m->len[i]) {
+              if (take[i] == 0) { l = m->len[i]; bytes[i] = l; take[i] = 1; t++; }   // oversize: truncate
+              break;
+            }
+            bytes[i] += l; take[i]++; t++;
+            if (t - r->tail >= avail) break;
+          }
+          total += bytes[i];
+        }
+        size_t sz = 48 + total + 16 * m->n;
+        uint8_t *buf = (uint8_t *)heap_caps_malloc(sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!buf) { xSemaphoreGive(s_ra_mtx); break; }
+        memset(buf, 0, 48);
+        auto put = [&](size_t o, uint32_t v) { uint32_t be = htonl_(v); memcpy(buf + o, &be, 4); };
+        size_t dpos = 48, dsc = 48 + total;
+        for (uint32_t i = 0; i < m->n; i++) {
+          uint32_t left = bytes[i];
+          for (uint32_t k = 0; k < take[i]; k++) {
+            uint32_t slot = r->tail % kRaSlots;
+            uint32_t l = std::min<uint32_t>(r->len[slot], left);
+            memcpy(buf + dpos, r->ring + (size_t)slot * r->mps, l);
+            dpos += l; left -= l; r->tail++;
+          }
+          put(dsc + 16 * i + 0, m->off[i]);
+          put(dsc + 16 * i + 4, m->len[i]);
+          put(dsc + 16 * i + 8, bytes[i]);
+          put(dsc + 16 * i + 12, 0);
+        }
+        xSemaphoreGive(s_ra_mtx);
+        put(0, USBIP_RET_SUBMIT); put(4, m->seqnum);
+        put(24, total); put(32, m->n);
+        this->write_bytes_(buf, sz);
+        free(buf);
+        r->delivered += m->n;
+        s_iso_stat_urbs++;
+      }
+      for (int k = 0; k < kIsoLiveMax; k++) if (s_iso_live[k] == m) { s_iso_live[k] = nullptr; break; }
+      free(m);
+      memmove(&r->pend[0], &r->pend[1], (r->npend - 1) * sizeof(IsoMeta *));
+      r->npend--;
+    }
+    if (r->active && millis() - s_ra_stat_ms > 5000) {
+      s_ra_stat_ms = millis();
+      ESP_LOGI(TAG, "[ISO-RA] ep 0x%02X: device packets %lu (errors %lu), client URBs %lu, buffered %lu, overflow %lu, waiting %d",
+               r->ep_addr, (unsigned long)r->dev_pkts, (unsigned long)r->dev_err, (unsigned long)r->client_urbs,
+               (unsigned long)(r->head - r->tail), (unsigned long)r->overflow, r->npend);
+    }
+  }
 }
 
 }  // namespace usbip

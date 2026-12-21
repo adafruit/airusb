@@ -3,3 +3,4 @@
 # Your Wi-Fi credentials / keys — never commit
 /secrets.yaml
 __pycache__/
+.idea/

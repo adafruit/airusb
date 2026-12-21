@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AirUSB Wi-Fi setup</title>
+<!--
+  AirUSB Wi-Fi setup over USB: a minimal, dependency-free Improv Serial client.
+  Protocol: https://www.improv-wifi.com/serial/  (no code copied from other projects)
+  Needs the Web Serial API (Chrome, Edge or Opera on desktop) and a secure origin
+  (https:// such as GitHub Pages, or http://localhost).
+  The firmware side is ESPHome's improv_serial component.
+-->
+<style>
+  :root { color-scheme: light dark; --accent: #2563eb; --ok: #15803d; --bad: #b91c1c; --muted: #6b7280; }
+  body { font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; max-width: 40rem; margin: 2rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.5rem; margin-bottom: .25rem; }
+  .sub { color: var(--muted); margin-top: 0; }
+  section { border: 1px solid #8884; border-radius: .5rem; padding: 1rem; margin: 1rem 0; }
+  button { font: inherit; padding: .45rem .9rem; border-radius: .4rem; border: 1px solid var(--accent); background: var(--accent); color: #fff; cursor: pointer; }
+  button.secondary { background: transparent; color: var(--accent); }
+  button:disabled { opacity: .5; cursor: default; }
+  h2 { font-size: 1.1rem; margin: 0 0 .5rem; }
+  label { display: block; margin: .6rem 0 .2rem; font-weight: 600; }
+  input, select { font: inherit; width: 100%; box-sizing: border-box; padding: .4rem; border-radius: .3rem; border: 1px solid #8888; }
+  .row { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
+  .row > select { flex: 1; width: auto; }
+  #status { font-weight: 600; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .muted { color: var(--muted); }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: .2rem 1rem; margin: .5rem 0 0; }
+  dt { color: var(--muted); } dd { margin: 0; }
+  details pre { max-height: 16rem; overflow: auto; font-size: .8rem; background: #8881; padding: .5rem; white-space: pre-wrap; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<h1>AirUSB Wi-Fi setup</h1>
+<p class="sub">Connect your AirUSB board's USB-C port to this computer to set or change its Wi-Fi network. Nothing is sent anywhere except to the board.</p>
+
+<section id="unsupported" hidden>
+  <p class="bad"><strong>This browser can't talk to USB serial devices.</strong></p>
+  <p>Use Chrome, Edge or Opera on a desktop/laptop computer. Or, without a computer:
+    when the board has no working Wi-Fi network it starts its own hotspot named
+    <code>airusb-xxxxxx</code>. Join it from a phone and a setup page opens (or browse to
+    <code>http://192.168.4.1</code>).</p>
+</section>
+
+<section id="connectBox">
+  <div class="row">
+    <button id="connectBtn">Connect to board…</button>
+    <button id="disconnectBtn" class="secondary" hidden>Disconnect</button>
+  </div>
+  <p id="status" class="muted">Not connected.</p>
+  <dl id="info" hidden>
+    <dt>Device</dt><dd id="infoName"></dd>
+    <dt>Firmware</dt><dd id="infoFw"></dd>
+    <dt>Chip</dt><dd id="infoChip"></dd>
+    <dt>Wi-Fi</dt><dd id="infoState"></dd>
+  </dl>
+</section>
+
+<section id="wifiBox" hidden>
+  <h2>Wi-Fi network</h2>
+  <form id="wifiForm" autocomplete="off">
+    <label for="ssidSelect">Network</label>
+    <div class="row">
+      <select id="ssidSelect"><option value="">Scanning…</option></select>
+      <button type="button" id="scanBtn" class="secondary">Rescan</button>
+    </div>
+    <p id="scanNote" class="muted" hidden>The board lists nearby networks only while it isn't connected to one. Type the network name below.</p>
+    <div id="manualBox" hidden>
+      <label for="ssidInput">Network name (SSID)</label>
+      <input id="ssidInput" maxlength="32" spellcheck="false">
+    </div>
+    <label for="pwInput">Password</label>
+    <input id="pwInput" type="password" maxlength="64" spellcheck="false" autocomplete="new-password">
+    <p class="row"><button type="submit" id="saveBtn">Save &amp; connect</button>
+      <span class="muted">2.4 GHz networks only.</span></p>
+  </form>
+</section>
+
+<details>
+  <summary>Board log</summary>
+  <pre id="log"></pre>
+</details>
+
+<script>
+"use strict";
+// ---- Improv Serial protocol (pure functions) ---- IMPROV-BEGIN
+const Improv = (() => {
+  const HEADER = [73, 77, 80, 82, 79, 86];          // "IMPROV"
+  const T = { STATE: 1, ERROR: 2, RPC: 3, RESULT: 4 };
+  const CMD = { WIFI: 1, STATE: 2, INFO: 3, SCAN: 4 };
+  const STATES = { 1: "authorization required", 2: "ready (no network set)", 3: "connecting…", 4: "connected" };
+  const ERRORS = { 0: "none", 1: "invalid request", 2: "unknown request", 3: "unable to connect to that network", 4: "not authorized", 255: "unknown error" };
+  const enc = new TextEncoder(), dec = new TextDecoder();
+
+  function frame(type, data) {
+    const pkt = [...HEADER, 1, type, data.length, ...data];
+    const sum = pkt.reduce((a, b) => (a + b) & 0xff, 0);
+    return Uint8Array.from([...pkt, sum, 10]);
+  }
+  function rpc(cmd, payload = []) { return frame(T.RPC, [cmd, payload.length, ...payload]); }
+  function wifiSettings(ssid, password) {
+    const s = enc.encode(ssid), p = enc.encode(password);
+    if (s.length < 1 || s.length > 32) throw new Error("Network name must be 1–32 bytes");
+    if (p.length > 64) throw new Error("Password must be at most 64 bytes");
+    return rpc(CMD.WIFI, [s.length, ...s, p.length, ...p]);
+  }
+  function strings(bytes) {
+    const out = [];
+    for (let i = 0; i < bytes.length; ) { const n = bytes[i]; out.push(dec.decode(Uint8Array.from(bytes.slice(i + 1, i + 1 + n)))); i += 1 + n; }
+    return out;
+  }
+  // Streaming parser: feed() raw bytes, get {packets, text}; text = bytes that were not Improv packets.
+  function Parser() {
+    let buf = [];
+    return {
+      feed(chunk) {
+        buf.push(...chunk);
+        const packets = []; const text = [];
+        for (;;) {
+          let i = -1;
+          for (let j = 0; j + 6 <= buf.length; j++) {
+            if (HEADER.every((h, k) => buf[j + k] === h)) { i = j; break; }
+          }
+          if (i < 0) {
+            // No full header: pass text through, but hold back a tail that could be the start of one.
+            let cut = buf.length;
+            for (let k = Math.max(0, buf.length - 5); k < buf.length; k++) {
+              if (HEADER.slice(0, buf.length - k).every((h, m) => buf[k + m] === h)) { cut = k; break; }
+            }
+            text.push(...buf.slice(0, cut)); buf = buf.slice(cut); break;
+          }
+          text.push(...buf.slice(0, i)); buf = buf.slice(i);
+          if (buf.length < 9) break;
+          if (buf[6] !== 1) { text.push(buf.shift()); continue; }      // not protocol version 1: plain text
+          const len = buf[8];
+          if (buf.length < 10 + len) break;
+          const pkt = buf.slice(0, 9 + len), ck = buf[9 + len];
+          if (pkt.reduce((a, b) => (a + b) & 0xff, 0) !== ck) { text.push(buf.shift()); continue; }
+          buf = buf.slice(10 + len);
+          if (buf[0] === 10) buf.shift();                               // newline the board sends after a packet
+          const type = pkt[7], data = pkt.slice(9);
+          if (type === T.RESULT) packets.push({ type, cmd: data[0], strings: strings(data.slice(2, 2 + data[1])) });
+          else packets.push({ type, value: data[0] });
+        }
+        return { packets, text: Uint8Array.from(text) };
+      },
+    };
+  }
+  return { T, CMD, STATES, ERRORS, frame, rpc, wifiSettings, strings, Parser };
+})();
+// ---- IMPROV-END
+
+const OTHER = "__other__";
+const $ = id => document.getElementById(id);
+const ui = { status(msg, cls = "") { $("status").textContent = msg; $("status").className = cls; } };
+let port = null, reader = null, writer = null, parser = null, waiters = [], scanList = [], reading = false;
+
+if (!("serial" in navigator)) {
+  $("unsupported").hidden = false; $("connectBox").hidden = true;
+}
+
+function log(text) {
+  const el = $("log");
+  el.textContent += text.replace(/\x1b\[[0-9;]*m/g, "");
+  if (el.textContent.length > 60000) el.textContent = el.textContent.slice(-40000);
+  el.scrollTop = el.scrollHeight;
+}
+
+// Resolves with the first packet matching pred, or rejects after ms.
+function waitFor(pred, ms) {
+  return new Promise((resolve, reject) => {
+    const w = { pred, resolve, reject };
+    w.timer = setTimeout(() => { waiters = waiters.filter(x => x !== w); reject(new Error("timeout")); }, ms);
+    waiters.push(w);
+  });
+}
+
+function handle(p) {
+  if (p.type === Improv.T.STATE) showState(p.value);
+  if (p.type === Improv.T.ERROR && p.value !== 0) ui.status("Error: " + (Improv.ERRORS[p.value] || p.value), "bad");
+  if (p.type === Improv.T.RESULT && p.cmd === Improv.CMD.INFO) {
+    const [fw, ver, chip, name] = p.strings;
+    $("infoName").textContent = name || "?"; $("infoFw").textContent = (fw || "") + " " + (ver || "");
+    $("infoChip").textContent = chip || "?"; $("info").hidden = false;
+  }
+  if (p.type === Improv.T.RESULT && (p.cmd === Improv.CMD.STATE || p.cmd === Improv.CMD.WIFI) && p.strings[0]) showUrl(p.strings[0]);
+  if (p.type === Improv.T.RESULT && p.cmd === Improv.CMD.SCAN && p.strings.length) {
+    scanList.push({ ssid: p.strings[0], rssi: +p.strings[1], secure: p.strings[2] === "YES" });
+  }
+  for (const w of [...waiters]) if (w.pred(p)) { clearTimeout(w.timer); waiters = waiters.filter(x => x !== w); w.resolve(p); }
+}
+
+function showState(s) {
+  $("infoState").textContent = Improv.STATES[s] || ("state " + s);
+  $("info").hidden = false;
+}
+function showUrl(url) {
+  const dd = $("infoState"); dd.textContent = "connected: ";
+  const a = document.createElement("a");
+  if (/^https?:\/\//i.test(url)) { a.href = url; a.target = "_blank"; a.rel = "noopener"; }   // link http(s) only
+  a.textContent = url; dd.append(a);
+}
+
+async function readLoop() {
+  reading = true;
+  const td = new TextDecoder();
+  try {
+    while (reading) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const { packets, text } = parser.feed(value);
+      if (text.length) log(td.decode(text, { stream: true }));
+      packets.forEach(handle);
+    }
+  } catch (e) {
+    if (reading) ui.status("Lost connection to the board: " + e.message, "bad");
+  } finally {
+    reading = false;
+  }
+}
+
+async function send(bytes) { await writer.write(bytes); }
+
+async function connect() {
+  try {
+    port = await navigator.serial.requestPort();
+  } catch { return; }                                // chooser cancelled
+  try {
+    await port.open({ baudRate: 115200 });
+    // Keep DTR and RTS asserted: on ESP32 USB-Serial-JTAG, other combinations can reset the chip.
+    await port.setSignals({ dataTerminalReady: true, requestToSend: true });
+  } catch (e) { ui.status("Could not open the port: " + e.message, "bad"); port = null; return; }
+  reader = port.readable.getReader(); writer = port.writable.getWriter(); parser = Improv.Parser();
+  readLoop();
+  $("connectBtn").hidden = true; $("disconnectBtn").hidden = false;
+  ui.status("Asking the board for its status…", "muted");
+  let ok = false;
+  for (let attempt = 0; attempt < 3 && !ok; attempt++) {
+    const got = waitFor(p => p.type === Improv.T.RESULT && p.cmd === Improv.CMD.INFO, 2000);
+    await send(Improv.rpc(Improv.CMD.STATE)); await send(Improv.rpc(Improv.CMD.INFO));
+    try { await got; ok = true; } catch { /* retry: the board may be booting */ }
+  }
+  if (!ok) {
+    ui.status("No answer. Is this an AirUSB board, connected by its USB-C port, running firmware with Wi-Fi setup (improv_serial)?", "bad");
+    return;
+  }
+  ui.status("Connected to the board.", "ok");
+  $("wifiBox").hidden = false;
+  scan();
+}
+
+async function disconnect() {
+  reading = false;
+  try { await reader.cancel(); } catch {}
+  try { reader.releaseLock(); writer.releaseLock(); await port.close(); } catch {}
+  port = reader = writer = null;
+  $("connectBtn").hidden = false; $("disconnectBtn").hidden = true; $("wifiBox").hidden = true; $("info").hidden = true;
+  ui.status("Not connected.", "muted");
+}
+
+async function scan() {
+  const sel = $("ssidSelect");
+  sel.innerHTML = ""; sel.append(new Option("Scanning…", "")); $("scanBtn").disabled = true;
+  scanList = [];
+  const done = waitFor(p => p.type === Improv.T.RESULT && p.cmd === Improv.CMD.SCAN && p.strings.length === 0, 15000);
+  await send(Improv.rpc(Improv.CMD.SCAN));
+  try { await done; } catch {}
+  sel.innerHTML = "";
+  const seen = new Set();
+  scanList.sort((a, b) => b.rssi - a.rssi).forEach(n => {
+    if (seen.has(n.ssid)) return; seen.add(n.ssid);
+    sel.append(new Option(n.ssid + (n.secure ? " 🔒" : "") + "  (" + n.rssi + " dBm)", n.ssid));
+  });
+  sel.append(new Option(seen.size ? "Other network…" : "Type a network name…", OTHER));
+  $("scanNote").hidden = seen.size > 0;
+  $("scanBtn").disabled = false;
+  onSelect();
+}
+
+function onSelect() {
+  const v = $("ssidSelect").value;
+  $("manualBox").hidden = v !== OTHER;
+  const n = scanList.find(x => x.ssid === v);
+  $("pwInput").disabled = !!n && !n.secure;
+}
+
+async function save(ev) {
+  ev.preventDefault();
+  const v = $("ssidSelect").value;
+  const ssid = v === OTHER ? $("ssidInput").value : v;
+  const pw = $("pwInput").disabled ? "" : $("pwInput").value;
+  let pkt;
+  try { pkt = Improv.wifiSettings(ssid, pw); } catch (e) { ui.status(e.message, "bad"); return; }
+  $("saveBtn").disabled = true;
+  ui.status("Sending to the board; it is joining the network…", "muted");
+  const result = waitFor(p => (p.type === Improv.T.RESULT && p.cmd === Improv.CMD.WIFI) ||
+                              (p.type === Improv.T.ERROR && p.value !== 0), 45000);
+  await send(pkt);
+  try {
+    const p = await result;
+    if (p.type === Improv.T.ERROR) ui.status("The board could not join that network. Check the name and password (2.4 GHz only).", "bad");
+    else { ui.status("Done! The board joined the network and saved it.", "ok"); if (p.strings[0]) showUrl(p.strings[0]); }
+  } catch {
+    ui.status("No answer from the board within 45 s. Check the board log below.", "bad");
+  }
+  $("saveBtn").disabled = false;
+}
+
+$("connectBtn").onclick = connect;
+$("disconnectBtn").onclick = disconnect;
+$("scanBtn").onclick = scan;
+$("ssidSelect").onchange = onSelect;
+$("wifiForm").onsubmit = save;
+if ("serial" in navigator) navigator.serial.addEventListener("disconnect", e => { if (e.target === port) disconnect(); });
+</script>
+</body>
+</html>

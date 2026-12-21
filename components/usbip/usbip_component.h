@@ -165,6 +165,8 @@ class USBIPComponent : public Component {
   // GPIO that switches 5 V on the USB-A port (e.g. a load-switch EN pin). -1 = no switch on this board.
   void set_vbus_pin(int pin) { this->vbus_pin_ = pin; }
   void set_usb_audio(bool en) { this->usb_audio_ = en; }
+  // 0 = auto, 1 = early, 2 = completion (see BulkOutAck in usbip_component.cpp)
+  void set_bulk_out_ack(uint8_t mode);
 
   /// Returns true if bulk OUT or IN data was transferred within the last window_ms milliseconds.
   bool is_printing(uint32_t window_ms = 250) const {
@@ -215,6 +217,7 @@ class USBIPComponent : public Component {
   bool handle_iso_transfer_(uint32_t seqnum, uint32_t ep, uint32_t direction,
                             uint32_t length, uint32_t num_packets);
   void iso_stop_interface_(uint8_t iface_num);
+  void iso_ra_service_();           // answer waiting capture URBs from the read-ahead buffers
   void send_iso_ok_(struct IsoMeta *m);
 
   // Utility functions

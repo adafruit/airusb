@@ -1,0 +1,157 @@
+# AirUSB for the Adafruit Metro ESP32-P4 Hydra (product 6536), with Wi-Fi set up
+# at run time instead of compiled in.
+# Build and flash: esphome run airusb-metro-p4-provision.yaml
+# (no secrets.yaml needed unless you add an OTA password with !secret)
+#
+# Printer goes in the USB-A port (P4 High-Speed OTG, usb_host peripheral_map 0).
+# USB-C (USB-Serial-JTAG) stays free for power, flashing and logs.
+# Wi-Fi comes from the on-board ESP32-C6 over SDIO (ESP-Hosted).
+
+substitutions:
+  # USBH_EN: GPIO14 -> AP22653 load switch EN (10k pull-down, so the port is off
+  # until this pin is driven high). Feeds VBUS_HS from the on-board 5 V boost.
+  vbus_gpio: "14"
+
+esphome:
+  name: airusb
+  friendly_name: "AirUSB"
+  name_add_mac_suffix: true
+
+esp32:
+  variant: esp32p4
+  # Current Hydra boards use pre-rev3 P4 silicon (the boot log shows
+  # "chip revision: v0.x" or "v1.x"). Set false only for rev 3 or later.
+  engineering_sample: true
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+    log_level: INFO   # shows ESP-Hosted / USB host messages; ERROR is quieter
+    sdkconfig_options:
+      # USB Host (same as airusb.yaml)
+      CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE: "4096"
+      CONFIG_USB_HOST_HW_BUFFER_BIAS_BALANCED: y
+      CONFIG_USB_HOST_ENABLE_ENUM_FILTER_CALLBACK: y
+      CONFIG_ESP_TASK_WDT_TIMEOUT_S: "30"
+
+      # PSRAM allocation policy (mode/speed come from the psram: block below)
+      CONFIG_SPIRAM_USE_MALLOC: y
+      CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL: "4096"
+      CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL: "32768"
+      CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP: y
+
+      CONFIG_COMPILER_OPTIMIZATION_PERF: y
+
+      # lwIP runs on the P4 (only the Wi-Fi radio is on the C6). 32 KB send
+      # buffer and window; 48 KB and larger send buffers cause drops on the C6 side.
+      CONFIG_LWIP_TCP_SND_BUF_DEFAULT: "32768"
+      CONFIG_LWIP_TCP_WND_DEFAULT: "32768"
+      CONFIG_LWIP_TCP_RECVMBOX_SIZE: "32"
+      CONFIG_LWIP_UDP_RECVMBOX_SIZE: "32"
+      CONFIG_LWIP_TCPIP_RECVMBOX_SIZE: "32"
+
+      # Unlike airusb.yaml (ESP32-S3), no CONFIG_SPIRAM_MODE_OCT,
+      # CONFIG_SPIRAM_SPEED_80M, QIO/80M flash bootloader settings or
+      # CONFIG_ESP_WIFI_* options: they don't apply to the P4 (Wi-Fi runs on the C6).
+
+psram:
+  mode: hex        # only mode on P4
+  speed: 200MHz    # try 100MHz if PSRAM tests fail on v1 silicon
+
+esp32_hosted:
+  type: sdio
+  variant: ESP32C6
+  reset_pin: GPIO47   # C6_EN
+  clk_pin: GPIO34
+  cmd_pin: GPIO36
+  d0_pin: GPIO31
+  d1_pin: GPIO30
+  d2_pin: GPIO29
+  d3_pin: GPIO28
+  bus_width: 4
+  slot: 1             # slot 0 is the IOMUX SD-card pins (GPIO39-44)
+  # sdio_frequency: 40MHz   # default
+
+logger:
+  # USB-C = USB-Serial-JTAG, a different controller from the USB-A host port,
+  # so logs work while USB host runs (unlike the S3). Fallback: UART0 (GPIO37/38).
+  hardware_uart: USB_SERIAL_JTAG
+  baud_rate: 115200
+  level: DEBUG
+  logs:
+    usbip: INFO
+
+# Firmware updates over Wi-Fi (OTA) are left out of this firmware: ota_guard keeps
+# all OTA code out of the build, including the web upload that captive_portal adds.
+# To have OTA in your own build, uncomment the ota: block and put a password in
+# secrets.yaml (the build fails without one). Then upload with "esphome upload" or
+# on the board's web page (user name: anything, password: this one).
+ota_guard:
+
+# ota:
+#   - platform: esphome
+#     password: !secret ota_password
+
+external_components:
+  - source:
+      type: local
+      path: ./components
+    components: [usbip, ota_guard]
+
+web_server:
+  port: 80
+
+# Wi-Fi setup without rebuilding the firmware. Whenever the board has no saved
+# network (or can't reach it for ap_timeout) it offers two ways in:
+#  - Over USB: connect the USB-C port to a computer and open the Wi-Fi setup page
+#    (docs/wifi-setup/index.html, or https://web.esphome.io) in Chrome or Edge.
+#  - Hotspot: join the "airusb-xxxxxx" network from a phone or laptop; the setup
+#    page opens (or browse to http://192.168.4.1).
+# The network is saved in flash and kept across firmware updates.
+wifi:
+  ap: {}               # hotspot SSID = device name (airusb-<mac suffix>), no password
+  # ap_timeout: 1min   # how long a saved network may fail before the hotspot comes back
+
+captive_portal:
+
+improv_serial:
+
+mdns:
+  services:
+    - service: _usbip
+      protocol: _tcp
+      port: 3240
+      txt:
+        model: "AirUSB"
+
+usbip:
+  port: 3240
+  vbus_pin: ${vbus_gpio}
+  # usb_audio: true   # optional on the P4: it only changes the USB FIFO split,
+  #                   # and the default split already has room for audio/video packets
+
+# update:
+#   - platform: esp32_hosted   # flash the C6's ESP-Hosted firmware if it is too old
+#     name: "C6 Firmware"
+#     path: <esp-hosted firmware .bin>
+#     sha256: <hash>
+
+sensor:
+  - platform: uptime
+    name: "Uptime"
+    update_interval: 60s
+    entity_category: "diagnostic"
+  - platform: wifi_signal
+    name: "Wi-Fi Signal"
+    update_interval: 60s
+    entity_category: "diagnostic"
+
+switch:
+  - platform: restart
+    name: "Restart Device"
+    entity_category: "diagnostic"
+  - platform: gpio
+    pin: ${vbus_gpio}
+    id: usb_a_vbus
+    name: "USB-A Port Power"
+    restore_mode: ALWAYS_ON
+    entity_category: "diagnostic"
