@@ -29,8 +29,9 @@ jobs:
           TAG: ${{ github.event.release.tag_name }}
           FIRMWARE: ${{ steps.build.outputs.firmware }}
         run: |
-          # A tag may contain "/", a file name can't
-          asset="airusb-metro-p4-provision-${TAG//\//-}.factory.bin"
+          # Keep this name the same in every release: the guide links to
+          # releases/latest/download/<this name>
+          asset="airusb-metro-p4-provision.factory.bin"
           cp "$FIRMWARE" "$asset"
           # --clobber: re-running the job replaces the file
           gh release upload "$TAG" "$asset" --clobber
