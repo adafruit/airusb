@@ -1,0 +1,20 @@
+name: Build
+
+on:
+  push:
+    branches: ["**"]  # every branch, but not tags (release.yml builds those)
+
+permissions:
+  contents: read
+
+jobs:
+  metro-p4-provision:
+    name: Metro P4 provisioning build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/build-metro-p4-provision

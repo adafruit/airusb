@@ -1,0 +1,36 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write  # needed to add files to the release
+
+jobs:
+  metro-p4-provision:
+    name: Metro P4 provisioning firmware
+    # Only in Adafruit's repo, not in forks or upstream
+    if: github.repository_owner == 'adafruit'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - id: build
+        uses: ./.github/actions/build-metro-p4-provision
+
+      - name: Upload firmware to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+          FIRMWARE: ${{ steps.build.outputs.firmware }}
+        run: |
+          # A tag may contain "/", a file name can't
+          asset="airusb-metro-p4-provision-${TAG//\//-}.factory.bin"
+          cp "$FIRMWARE" "$asset"
+          # --clobber: re-running the job replaces the file
+          gh release upload "$TAG" "$asset" --clobber

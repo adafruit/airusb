@@ -1,0 +1,40 @@
+name: Build Metro P4 provisioning firmware
+description: >-
+  Builds airusb-metro-p4-provision.yaml with ESPHome. The repo must already be
+  checked out. No secrets.yaml is needed: Wi-Fi is set up on the board and OTA
+  is left out of this build.
+
+inputs:
+  esphome-version:
+    description: ESPHome version to build with
+    default: "2026.11.2"
+
+outputs:
+  firmware:
+    description: Path of the complete firmware image (flash it at address 0x0)
+    value: ${{ steps.build.outputs.firmware }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v7
+      with:
+        python-version: "3.13"
+
+    - name: Install ESPHome
+      shell: bash
+      env:
+        ESPHOME_VERSION: ${{ inputs.esphome-version }}
+      run: pip install "esphome==${ESPHOME_VERSION}"
+
+    # ESPHome downloads the ESP-IDF toolchain itself on the first build.
+    - name: Build firmware
+      id: build
+      shell: bash
+      run: |
+        esphome compile airusb-metro-p4-provision.yaml
+        # "airusb" is the esphome: name: in the YAML
+        firmware=.esphome/build/airusb/build/firmware.factory.bin
+        test -s "$firmware"
+        ls -l "$firmware"
+        echo "firmware=$firmware" >> "$GITHUB_OUTPUT"
